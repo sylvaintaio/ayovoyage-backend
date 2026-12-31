@@ -70,7 +70,7 @@ func cashAgency(p auth.Principal, agencyID *uuid.UUID) (uuid.UUID, error) {
 	if agencyID == nil {
 		return uuid.Nil, huma.Error422UnprocessableEntity("Choisissez une agence")
 	}
-	if !p.HasRole(auth.RoleCompanyAdmin, auth.RoleFinance) && (p.AgencyID == nil || *p.AgencyID != *agencyID) {
+	if !p.CanUseAgency(*agencyID) {
 		return uuid.Nil, huma.Error403Forbidden("Vous ne pouvez consulter que la caisse de votre agence")
 	}
 	return *agencyID, nil
@@ -224,7 +224,7 @@ func (s *Service) registerCash(api huma.API) {
 			if in.AgencyID != uuid.Nil {
 				filter = &in.AgencyID
 			}
-			if !p.HasRole(auth.RoleCompanyAdmin, auth.RoleFinance) { // caissier / chef d'agence : leur agence seulement
+			if !p.Can(auth.PermAllAgencies) { // caissier / chef d'agence : leur agence seulement
 				if p.AgencyID == nil {
 					return &struct{ Body []CashClosure }{Body: []CashClosure{}}, nil
 				}

@@ -8,6 +8,9 @@ RETURNING *;
 -- name: GetPaymentByIdempotencyKey :one
 SELECT * FROM payments WHERE idempotency_key = $1;
 
+-- name: GetPayment :one
+SELECT * FROM payments WHERE id = $1;
+
 -- name: GetPaymentForUpdate :one
 SELECT * FROM payments WHERE id = $1 FOR UPDATE;
 
@@ -23,11 +26,33 @@ UPDATE payments SET status = 'succeeded', succeeded_at = now() WHERE id = $1 RET
 -- name: MarkPaymentFailed :one
 UPDATE payments SET status = $2, failure_reason = $3 WHERE id = $1 RETURNING *;
 
+-- name: ListPendingBookingPayments :many
+-- Paiements en ligne lancés et pas encore tranchés par le fournisseur.
+SELECT * FROM payments
+WHERE booking_id = $1 AND status = 'pending' AND provider_reference IS NOT NULL
+ORDER BY created_at DESC LIMIT 5;
+
+-- name: ClaimPaymentsToCheck :many
+-- Rattrapage : paiements en attente à revérifier auprès du fournisseur, chaque minute au début,
+-- puis de moins en moins souvent (un dixième de leur âge), pendant 7 jours.
+UPDATE payments SET checked_at = now()
+WHERE id IN (
+    SELECT p.id FROM payments p
+    WHERE p.status = 'pending' AND p.provider_reference IS NOT NULL
+      AND p.created_at < now() - interval '1 minute' AND p.created_at > now() - interval '7 days'
+      AND (p.checked_at IS NULL OR p.checked_at < now() - greatest(interval '1 minute', (now() - p.created_at) / 10))
+    ORDER BY p.checked_at NULLS FIRST, p.created_at
+    LIMIT @lim FOR UPDATE SKIP LOCKED)
+RETURNING id;
+
 -- name: ListBookingPayments :many
 SELECT * FROM payments WHERE booking_id = $1 ORDER BY created_at;
 
 -- name: GetSucceededPaymentForBooking :one
-SELECT * FROM payments WHERE booking_id = $1 AND status = 'succeeded' ORDER BY succeeded_at DESC LIMIT 1;
+-- Paiement qui a réglé la réservation (un paiement en trop, remboursé à part, n'est pas retenu).
+SELECT * FROM payments p WHERE p.booking_id = $1 AND p.status = 'succeeded'
+  AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.duplicate)
+ORDER BY p.succeeded_at DESC LIMIT 1;
 
 -- name: InsertPaymentEvent :one
 INSERT INTO payment_events (provider, event_id, payload)
@@ -43,6 +68,13 @@ UPDATE payment_events SET processed_at = now() WHERE id = $1;
 -- name: InsertRefund :one
 INSERT INTO refunds (company_id, booking_id, payment_id, amount, reason, requested_by_type, requested_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING *;
+
+-- name: InsertDuplicateRefund :one
+-- Paiement en trop : au plus un remboursement par paiement.
+INSERT INTO refunds (company_id, booking_id, payment_id, amount, reason, requested_by_type, duplicate)
+VALUES (@company_id, @booking_id, @payment_id, @amount, @reason, 'system', true)
+ON CONFLICT (payment_id) WHERE duplicate DO NOTHING
 RETURNING *;
 
 -- name: GetRefundForUpdate :one
@@ -62,6 +94,11 @@ FROM refunds rf
 JOIN bookings b ON b.id = rf.booking_id
 WHERE rf.company_id = @company_id
   AND (sqlc.narg('status')::text IS NULL OR rf.status = sqlc.narg('status')::text)
+  AND (sqlc.narg('agency_id')::uuid IS NULL OR b.agency_id = sqlc.narg('agency_id')::uuid
+       OR EXISTS (SELECT 1 FROM departures d JOIN routes r ON r.id = d.route_id
+                  WHERE d.id = b.departure_id AND r.origin_agency_id = sqlc.narg('agency_id')::uuid)
+       OR EXISTS (SELECT 1 FROM departure_stops ds JOIN stop_points sp ON sp.id = ds.stop_point_id
+                  WHERE ds.departure_id = b.departure_id AND ds.seq = b.boarding_seq AND sp.agency_id = sqlc.narg('agency_id')::uuid))
 ORDER BY rf.created_at DESC
 LIMIT @lim OFFSET @off;
 

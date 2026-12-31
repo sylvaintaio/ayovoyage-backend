@@ -12,6 +12,31 @@ import (
 	"github.com/google/uuid"
 )
 
+const bookingInAgencyScope = `-- name: BookingInAgencyScope :one
+SELECT EXISTS (
+    SELECT 1 FROM bookings b
+    JOIN departures d ON d.id = b.departure_id
+    JOIN routes r ON r.id = d.route_id
+    WHERE b.id = $1
+      AND (b.agency_id = $2::uuid OR r.origin_agency_id = $2::uuid
+           OR EXISTS (SELECT 1 FROM departure_stops ds JOIN stop_points sp ON sp.id = ds.stop_point_id
+                      WHERE ds.departure_id = b.departure_id AND ds.seq = b.boarding_seq AND sp.agency_id = $2::uuid))
+)::boolean
+`
+
+type BookingInAgencyScopeParams struct {
+	BookingID uuid.UUID
+	AgencyID  uuid.UUID
+}
+
+// Réservation d'une agence : le car en part, le voyageur y monte, ou elle l'a vendue.
+func (q *Queries) BookingInAgencyScope(ctx context.Context, arg BookingInAgencyScopeParams) (bool, error) {
+	row := q.db.QueryRow(ctx, bookingInAgencyScope, arg.BookingID, arg.AgencyID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const cancelBookingTickets = `-- name: CancelBookingTickets :exec
 UPDATE tickets SET status = 'cancelled' WHERE booking_id = $1 AND status = 'valid'
 `
@@ -1901,7 +1926,7 @@ func (q *Queries) ListPayLaterReminders(ctx context.Context) ([]uuid.UUID, error
 }
 
 const lockDepartureForBooking = `-- name: LockDepartureForBooking :one
-SELECT d.id, d.company_id, d.route_id, d.bus_id, d.layout_id, d.departure_at, d.arrival_eta, d.base_price, d.status, d.driver_id, d.agent_id, d.notes, d.created_at, d.updated_at, d.schedule_id, d.service_date, d.schedule_override, co.booking_hold_minutes, co.sales_cutoff_minutes, co.currency
+SELECT d.id, d.company_id, d.route_id, d.bus_id, d.layout_id, d.departure_at, d.arrival_eta, d.base_price, d.status, d.driver_id, d.agent_id, d.notes, d.created_at, d.updated_at, d.schedule_id, d.service_date, d.schedule_override, d.track_token, co.booking_hold_minutes, co.sales_cutoff_minutes, co.currency
 FROM departures d
 JOIN companies co ON co.id = d.company_id
 WHERE d.id = $1
@@ -1926,6 +1951,7 @@ type LockDepartureForBookingRow struct {
 	ScheduleID         *uuid.UUID
 	ServiceDate        *time.Time
 	ScheduleOverride   bool
+	TrackToken         string
 	BookingHoldMinutes int32
 	SalesCutoffMinutes int32
 	Currency           string
@@ -1953,6 +1979,7 @@ func (q *Queries) LockDepartureForBooking(ctx context.Context, id uuid.UUID) (Lo
 		&i.ScheduleID,
 		&i.ServiceDate,
 		&i.ScheduleOverride,
+		&i.TrackToken,
 		&i.BookingHoldMinutes,
 		&i.SalesCutoffMinutes,
 		&i.Currency,

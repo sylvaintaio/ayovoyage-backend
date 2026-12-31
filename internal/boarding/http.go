@@ -58,7 +58,9 @@ type Manifest struct {
 	Passengers  []ManifestEntry           `json:"passengers"`
 	Stops       []departure.DepartureStop `json:"stops" doc:"Arrêts du départ, dans l'ordre : en attente et descentes par arrêt"`
 	Visits      []StopVisit               `json:"visits" doc:"Journal des arrêts déjà déclarés"`
-	Onboard     *departure.OnboardKit     `json:"onboard,omitempty" doc:"Contrôleur : places et prix pour vendre à bord, même sans réseau"`
+	Controller  bool                      `json:"controller" doc:"Je suis le contrôleur du départ (ou administrateur) : arrêts et caisse à bord"`
+	Onboard     *departure.OnboardKit     `json:"onboard,omitempty" doc:"Contrôleur avec le droit onboard.sell : places et prix pour vendre à bord, même sans réseau"`
+	TrackURL    string                    `json:"track_url,omitempty" doc:"Lien public de suivi, à montrer aux voyageurs (QR code)"`
 	GeneratedAt time.Time                 `json:"generated_at"`
 }
 
@@ -245,7 +247,11 @@ func (h *Handler) Register(api huma.API) {
 				if out.Body.Stops, err = departure.LoadStops(ctx, q, in.ID); err != nil {
 					return err
 				}
-				if acc.controller || p.Role == auth.RoleCompanyAdmin {
+				if h.Departures != nil {
+					out.Body.TrackURL = h.Departures.TrackURL(d)
+				}
+				out.Body.Controller = acc.controller || p.Role == auth.RoleCompanyAdmin
+				if out.Body.Controller && p.Can(auth.PermOnboardSell) {
 					kit, err := departure.LoadOnboardKit(ctx, q, d)
 					if err != nil {
 						return err

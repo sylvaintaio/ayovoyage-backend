@@ -186,6 +186,7 @@ func (s *Service) applyChange(ctx context.Context, a changeActor, bookingID, dep
 				"fee": quote.Fee, "at_counter": a.staff, "fee_waived": a.waiveFee}); err != nil {
 			return err
 		}
+		var paid *store.Payment
 		if a.staff && nb.TotalAmount > 0 { // guichet : encaissement en espèces immédiat
 			staffID := a.principal.ID
 			pay, err := q.InsertPayment(ctx, store.InsertPaymentParams{
@@ -196,12 +197,13 @@ func (s *Service) applyChange(ctx context.Context, a changeActor, bookingID, dep
 			if err != nil {
 				return err
 			}
-			if _, err := q.MarkPaymentSucceeded(ctx, pay.ID); err != nil {
+			if pay, err = q.MarkPaymentSucceeded(ctx, pay.ID); err != nil {
 				return err
 			}
+			paid = &pay
 		}
 		if a.staff || nb.TotalAmount == 0 {
-			if _, err := s.ConfirmPaid(ctx, tx, q, nb.ID); err != nil {
+			if _, err := s.ConfirmPaid(ctx, tx, q, nb.ID, paid); err != nil {
 				return err
 			}
 		}

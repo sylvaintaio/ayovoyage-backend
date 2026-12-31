@@ -73,6 +73,9 @@ func Op(id, method, path, tag, summary string, access Access, roles ...string) h
 		} else {
 			op.Description = "Réservé au **personnel** (tous rôles)."
 		}
+		if a, ok := auth.Operations[id]; ok {
+			op.Description += " Droit `" + a.Perm + "`, réglable par la compagnie."
+		}
 		op.Errors = []int{http.StatusUnauthorized, http.StatusForbidden}
 	}
 	return op
@@ -97,9 +100,12 @@ func WithDescription(op huma.Operation, text string) huma.Operation {
 	return op
 }
 
+// PermissionLoader complète un membre du personnel avec ses droits effectifs.
+type PermissionLoader func(ctx context.Context, p *auth.Principal) error
+
 // AuthMiddleware authentifie la requête (Bearer ou cookie HttpOnly),
 // vérifie le CSRF pour les cookies et applique les règles d'accès de l'opération.
-func AuthMiddleware(api huma.API, issuer *auth.TokenIssuer) func(huma.Context, func(huma.Context)) {
+func AuthMiddleware(api huma.API, issuer *auth.TokenIssuer, load PermissionLoader) func(huma.Context, func(huma.Context)) {
 	return func(ctx huma.Context, next func(huma.Context)) {
 		access, _ := ctx.Operation().Metadata[metaAccess].(Access)
 		roles, _ := ctx.Operation().Metadata[metaRoles].([]string)
@@ -146,7 +152,18 @@ func AuthMiddleware(api huma.API, issuer *auth.TokenIssuer) func(huma.Context, f
 				return
 			}
 		case Staff:
-			if !p.IsStaff() || (len(roles) > 0 && !p.HasRole(roles...)) {
+			if p.IsStaff() && load != nil {
+				if err := load(ctx.Context(), &p); err != nil {
+					slog.Error("lecture des droits", "staff", p.ID, "err", err)
+					_ = huma.WriteErr(api, ctx, http.StatusInternalServerError, "Erreur interne, veuillez réessayer")
+					return
+				}
+			}
+			allowed, configurable := p.CanCall(ctx.Operation().OperationID)
+			if !configurable { // rôles fixes : administration, application Agent
+				allowed = len(roles) == 0 || p.HasRole(roles...)
+			}
+			if !p.IsStaff() || !allowed {
 				_ = huma.WriteErr(api, ctx, http.StatusForbidden, "Droits insuffisants pour cette opération")
 				return
 			}

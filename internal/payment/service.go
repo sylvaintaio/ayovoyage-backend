@@ -3,6 +3,7 @@ package payment
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,11 +12,13 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river"
 
 	"busvoyage/internal/auth"
 	"busvoyage/internal/booking"
 	"busvoyage/internal/config"
 	"busvoyage/internal/invoice"
+	"busvoyage/internal/jobs"
 	"busvoyage/internal/platform/apix"
 	"busvoyage/internal/platform/database"
 	"busvoyage/internal/platform/phone"
@@ -60,8 +63,11 @@ func toPayment(p store.Payment) Payment {
 
 // apply applique un statut confirmé par le fournisseur. Idempotent.
 func (s *Service) apply(ctx context.Context, tx pgx.Tx, q *store.Queries, pay store.Payment, st Status) (store.Payment, error) {
-	if pay.Status != "pending" {
-		return pay, nil // déjà traité
+	// Déjà traité. Exception : un paiement refusé puis réussi (nouvel essai sur la page du fournisseur) est bien
+	// encaissé, il doit confirmer la réservation ou être remboursé.
+	retried := (pay.Status == "failed" || pay.Status == "cancelled") && st.State == StateSucceeded
+	if pay.Status != "pending" && !retried {
+		return pay, nil
 	}
 	switch st.State {
 	case StateSucceeded:
@@ -76,7 +82,7 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, q *store.Queries, pay st
 			return pay, err
 		}
 		if pay.BookingID != nil { // les colis sont payés en espèces, jamais en ligne
-			if _, err := s.Bookings.ConfirmPaid(ctx, tx, q, *pay.BookingID); err != nil {
+			if _, err := s.Bookings.ConfirmPaid(ctx, tx, q, *pay.BookingID, &updated); err != nil {
 				return pay, err
 			}
 		}
@@ -113,6 +119,22 @@ func (s *Service) initiate(ctx context.Context, tenant database.Tenant, owns fun
 	if !ok {
 		return Payment{}, huma.Error422UnprocessableEntity("Moyen de paiement indisponible : " + providerName)
 	}
+	// Paiement déjà lancé pour cette réservation (autre onglet, autre appareil, application relancée) :
+	// le fournisseur est interrogé, et le même paiement est repris au lieu d'en ouvrir un second.
+	var known bool
+	if err := s.DB.Tx(ctx, tenant, func(_ pgx.Tx, q *store.Queries) error {
+		b, err := q.GetBooking(ctx, bookingID)
+		known = err == nil && owns(b)
+		return nil
+	}); err != nil {
+		return Payment{}, err
+	}
+	if !known {
+		return Payment{}, apix.NotFound("Réservation")
+	}
+	if err := s.SyncBooking(ctx, bookingID); err != nil {
+		slog.Warn("vérification des paiements en cours", "booking", bookingID, "err", err)
+	}
 	var (
 		pay      store.Payment
 		existing bool
@@ -129,8 +151,19 @@ func (s *Service) initiate(ctx context.Context, tenant database.Tenant, owns fun
 			if prev.BookingID == nil || *prev.BookingID != b.ID {
 				return huma.Error409Conflict("Clé d'idempotence déjà utilisée pour une autre réservation")
 			}
-			pay, existing = prev, true
-			return nil
+			stuck := prev.Status == "pending" && prev.CheckoutUrl == nil && time.Since(prev.CreatedAt) > initiateGrace
+			if prev.Status != "failed" && prev.Status != "cancelled" && !stuck {
+				pay, existing = prev, true
+				return nil
+			}
+			// Paiement refusé, annulé ou jamais ouvert : un nouvel essai avec la même clé ouvre un nouveau paiement.
+			if stuck {
+				if _, err := q.MarkPaymentFailed(ctx, store.MarkPaymentFailedParams{ID: prev.ID, Status: "failed",
+					FailureReason: "Initialisation interrompue"}); err != nil {
+					return err
+				}
+			}
+			key = keyPrefix + "retry:" + uuid.NewString()
 		} else if !database.IsNotFound(err) {
 			return err
 		}
@@ -142,6 +175,17 @@ func (s *Service) initiate(ctx context.Context, tenant database.Tenant, owns fun
 		}
 		if b.TotalAmount <= 0 {
 			return huma.Error409Conflict("Aucun montant à payer")
+		}
+		open, err := q.ListPendingBookingPayments(ctx, &b.ID)
+		if err != nil {
+			return err
+		}
+		for _, o := range open {
+			if o.Provider == providerName && o.Method == method && o.PayerPhone == payerPhone && o.Amount == b.TotalAmount &&
+				o.CheckoutUrl != nil && time.Since(o.CreatedAt) < checkoutReuse {
+				pay, existing = o, true
+				return nil
+			}
 		}
 		pay, err = q.InsertPayment(ctx, store.InsertPaymentParams{
 			CompanyID: b.CompanyID, BookingID: &b.ID, Provider: providerName, Method: method, Amount: b.TotalAmount,
@@ -179,23 +223,91 @@ func (s *Service) initiate(ctx context.Context, tenant database.Tenant, owns fun
 	return toPayment(pay), err
 }
 
+const (
+	// initiateGrace : délai laissé à une ouverture de paiement en cours avant de la croire interrompue.
+	initiateGrace = time.Minute
+	// checkoutReuse : durée pendant laquelle une page de paiement ouverte est réutilisée.
+	checkoutReuse = 30 * time.Minute
+	// syncTimeout : vérification des paiements en cours avant d'en ouvrir un autre ou d'encaisser.
+	syncTimeout = 8 * time.Second
+	// reconcileBatch : paiements revérifiés à chaque passage de la tâche de rattrapage.
+	reconcileBatch = 50
+)
+
+// SyncBooking vérifie auprès du fournisseur les paiements en ligne en cours d'une réservation.
+// Limité dans le temps : un fournisseur lent ne bloque ni le client ni le caissier.
+func (s *Service) SyncBooking(ctx context.Context, bookingID uuid.UUID) error {
+	ctx, cancel := context.WithTimeout(ctx, syncTimeout)
+	defer cancel()
+	var open []store.Payment
+	if err := s.DB.Tx(ctx, database.System(), func(_ pgx.Tx, q *store.Queries) error {
+		var err error
+		open, err = q.ListPendingBookingPayments(ctx, &bookingID)
+		return err
+	}); err != nil {
+		return err
+	}
+	var failed error
+	for _, p := range open {
+		if _, err := s.Reconcile(ctx, p.ID); err != nil {
+			failed = errors.Join(failed, err)
+		}
+	}
+	return failed
+}
+
+// ReconcileWorker rattrape les paiements dont la notification s'est perdue : sans lui, un client débité
+// qui ferme la page garderait une réservation expirée, sans billet ni remboursement.
+type ReconcileWorker struct {
+	river.WorkerDefaults[jobs.ReconcilePaymentsArgs]
+	S *Service
+}
+
+func (w *ReconcileWorker) Timeout(*river.Job[jobs.ReconcilePaymentsArgs]) time.Duration {
+	return 10 * time.Minute
+}
+
+func (w *ReconcileWorker) Work(ctx context.Context, _ *river.Job[jobs.ReconcilePaymentsArgs]) error {
+	var ids []uuid.UUID
+	if err := w.S.DB.Tx(ctx, database.System(), func(_ pgx.Tx, q *store.Queries) error {
+		var err error
+		ids, err = q.ClaimPaymentsToCheck(ctx, reconcileBatch)
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, id := range ids { // un paiement en échec n'empêche pas les autres ; il sera revu au passage suivant
+		if _, err := w.S.Reconcile(ctx, id); err != nil {
+			slog.Error("rattrapage d'un paiement", "payment", id, "err", err)
+		}
+	}
+	return nil
+}
+
 // Reconcile interroge le fournisseur pour un paiement en attente (utile si le webhook tarde).
+// L'appel réseau se fait hors transaction ; le statut est ensuite appliqué sous verrou.
 func (s *Service) Reconcile(ctx context.Context, paymentID uuid.UUID) (store.Payment, error) {
 	var pay store.Payment
-	err := s.DB.Tx(ctx, database.System(), func(tx pgx.Tx, q *store.Queries) error {
+	if err := s.DB.Tx(ctx, database.System(), func(_ pgx.Tx, q *store.Queries) error {
 		var err error
-		pay, err = q.GetPaymentForUpdate(ctx, paymentID)
-		if err != nil || pay.Status != "pending" || pay.ProviderReference == nil {
+		pay, err = q.GetPayment(ctx, paymentID)
+		return err
+	}); err != nil || pay.Status != "pending" || pay.ProviderReference == nil {
+		return pay, err
+	}
+	prov, ok := s.Providers[pay.Provider]
+	if !ok {
+		return pay, nil
+	}
+	st, err := prov.FetchStatus(ctx, *pay.ProviderReference)
+	if err != nil {
+		slog.Warn("vérification du statut de paiement", "payment", pay.ID, "err", err)
+		return pay, nil
+	}
+	err = s.DB.Tx(ctx, database.System(), func(tx pgx.Tx, q *store.Queries) error {
+		var err error
+		if pay, err = q.GetPaymentForUpdate(ctx, paymentID); err != nil {
 			return err
-		}
-		prov, ok := s.Providers[pay.Provider]
-		if !ok {
-			return nil
-		}
-		st, err := prov.FetchStatus(ctx, *pay.ProviderReference)
-		if err != nil {
-			slog.Warn("vérification du statut de paiement", "payment", pay.ID, "err", err)
-			return nil
 		}
 		pay, err = s.apply(ctx, tx, q, pay, st)
 		return err
@@ -470,13 +582,14 @@ type Refund struct {
 	ProcessedAt      *time.Time `json:"processed_at,omitempty"`
 	ProcessMethod    *string    `json:"process_method,omitempty" doc:"Mode de versement (mobile_money, cash…)"`
 	ProcessedAgency  *uuid.UUID `json:"processed_agency_id,omitempty"`
+	Duplicate        bool       `json:"duplicate" doc:"Paiement en trop : la réservation reste confirmée"`
 	CreatedAt        time.Time  `json:"created_at"`
 }
 
 func toRefund(r store.Refund) Refund {
 	return Refund{ID: r.ID, BookingID: r.BookingID, PaymentID: r.PaymentID, Amount: r.Amount, Reason: r.Reason, Status: r.Status,
 		RequestedByType: r.RequestedByType, RequestedBy: r.RequestedBy, ApprovedBy: r.ApprovedBy, DecidedAt: r.DecidedAt,
-		ProcessedAt: r.ProcessedAt, ProcessMethod: r.ProcessMethod, ProcessedAgency: r.ProcessedAgencyID, CreatedAt: r.CreatedAt}
+		ProcessedAt: r.ProcessedAt, ProcessMethod: r.ProcessMethod, ProcessedAgency: r.ProcessedAgencyID, Duplicate: r.Duplicate, CreatedAt: r.CreatedAt}
 }
 
 func (s *Service) registerRefunds(api huma.API) {
@@ -490,11 +603,18 @@ func (s *Service) registerRefunds(api huma.API) {
 			p := auth.MustFromContext(ctx)
 			out := &struct{ Body []Refund }{Body: []Refund{}}
 			err := s.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
-				rows, err := q.ListRefunds(ctx, store.ListRefundsParams{CompanyID: p.CompanyID, Status: apix.NilIfEmpty(in.Status), Lim: in.Limit, Off: in.Offset})
+				var agency *uuid.UUID
+				if !p.Can(auth.PermAllAgencies) { // remboursements de son agence seulement
+					if p.AgencyID == nil {
+						return nil
+					}
+					agency = p.AgencyID
+				}
+				rows, err := q.ListRefunds(ctx, store.ListRefundsParams{CompanyID: p.CompanyID, AgencyID: agency, Status: apix.NilIfEmpty(in.Status), Lim: in.Limit, Off: in.Offset})
 				for _, r := range rows {
 					rf := toRefund(store.Refund{ID: r.ID, BookingID: r.BookingID, PaymentID: r.PaymentID, Amount: r.Amount, Reason: r.Reason,
 						Status: r.Status, RequestedByType: r.RequestedByType, RequestedBy: r.RequestedBy, ApprovedBy: r.ApprovedBy,
-						DecidedAt: r.DecidedAt, ProcessedAt: r.ProcessedAt, CreatedAt: r.CreatedAt})
+						DecidedAt: r.DecidedAt, ProcessedAt: r.ProcessedAt, CreatedAt: r.CreatedAt, Duplicate: r.Duplicate})
 					rf.BookingReference = r.BookingReference
 					out.Body = append(out.Body, rf)
 				}
@@ -524,6 +644,9 @@ func (s *Service) registerRefunds(api huma.API) {
 				if err != nil {
 					return err
 				}
+				if err := booking.RequireAgencyScope(ctx, q, p, r.BookingID); err != nil {
+					return err
+				}
 				if r.Status != "requested" {
 					return huma.Error409Conflict("Ce remboursement a déjà été traité")
 				}
@@ -532,7 +655,7 @@ func (s *Service) registerRefunds(api huma.API) {
 					return err
 				}
 				if in.Body.Approve && r.Amount > company.RefundApprovalThreshold {
-					if !p.HasRole(auth.RoleCompanyAdmin, auth.RoleFinance) {
+					if !p.Can(auth.PermRefundsHigh) {
 						return huma.Error403Forbidden("Montant supérieur au seuil : validation par un administrateur ou la finance requise")
 					}
 					if r.RequestedBy != nil && *r.RequestedBy == p.ID {
@@ -548,7 +671,8 @@ func (s *Service) registerRefunds(api huma.API) {
 				if err != nil {
 					return err
 				}
-				if in.Body.Approve {
+				// Paiement en trop : la réservation et ses billets restent valables.
+				if in.Body.Approve && !r.Duplicate {
 					if _, err := q.SetBookingStatus(ctx, store.SetBookingStatusParams{ID: r.BookingID, Status: "refunded", CancelReason: r.Reason}); err != nil {
 						return err
 					}
@@ -612,7 +736,9 @@ func (s *Service) registerRefunds(api huma.API) {
 					return err
 				}
 				out.Body = toRefund(updated)
-				invoice.ForRefund(ctx, tx, q, updated, p.ID)
+				if !updated.Duplicate { // un paiement en trop n'a jamais été facturé : pas d'avoir
+					invoice.ForRefund(ctx, tx, q, updated, p.ID)
+				}
 				return apix.Audit(ctx, q, &p.CompanyID, "refund.processed", "refund", r.ID.String(), nil, out.Body)
 			})
 			return out, apix.Err(err)

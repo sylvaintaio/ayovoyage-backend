@@ -84,6 +84,19 @@ WHERE b.departure_id = @departure_id AND b.status = 'confirmed' AND b.customer_i
   AND b.boarding_seq > @after_seq
 ORDER BY b.id;
 
+-- name: ListTravellersOnTrip :many
+-- Voyageurs avec un compte encore concernés par le trajet après l'arrêt after_seq : à bord et pas encore
+-- descendus, ou qui attendent plus loin.
+SELECT b.id AS booking_id, b.customer_id, b.boarding_seq, b.alighting_seq,
+       bool_or(t.status = 'used')::boolean AS aboard
+FROM bookings b
+JOIN tickets t ON t.booking_id = b.id AND t.status IN ('valid', 'used')
+WHERE b.departure_id = @departure_id AND b.status = 'confirmed' AND b.customer_id IS NOT NULL
+  AND b.alighting_seq > @after_seq
+GROUP BY b.id
+HAVING bool_or(t.status = 'used') OR b.boarding_seq > @after_seq
+ORDER BY b.id;
+
 -- name: ListDepartureStaffIDs :many
 -- Contrôleur, chauffeur et autres membres d'équipage d'un départ.
 SELECT x.staff_id::uuid AS staff_id, x.role::text AS role FROM (

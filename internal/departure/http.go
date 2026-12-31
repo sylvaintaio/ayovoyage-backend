@@ -34,6 +34,8 @@ const (
 var LocalTZ = time.FixedZone("WAT", 3600)
 
 type Handler struct {
+	// WebURL : adresse du site (lien public de suivi).
+	WebURL   string
 	DB       *database.DB
 	Bookings *booking.Service
 	Queue    *jobs.Queue
@@ -155,6 +157,7 @@ type AdminDeparture struct {
 	ID           uuid.UUID  `json:"id"`
 	RouteID      uuid.UUID  `json:"route_id"`
 	RouteName    string     `json:"route_name"`
+	OriginAgency *uuid.UUID `json:"origin_agency_id,omitempty" doc:"Agence d'où part le car (périmètre d'un chef d'agence)"`
 	BusID        uuid.UUID  `json:"bus_id"`
 	PlateNumber  string     `json:"plate_number"`
 	DepartureAt  time.Time  `json:"departure_at"`
@@ -171,9 +174,10 @@ type AdminDeparture struct {
 	BoardedSeats int32      `json:"boarded_seats"`
 	PeakSeats    int32      `json:"peak_seats" doc:"Charge maximale sur un tronçon : places libres = seat_count - peak_seats (sold_seats compte les passagers, revente comprise)"`
 	// Fiche du départ uniquement :
-	Stops  []DepartureStop `json:"stops,omitempty" doc:"Arrêts et heures prévues"`
-	Crew   []CrewMember    `json:"crew,omitempty" doc:"Contrôleur, chauffeur et autres membres"`
-	Visits []StopVisitView `json:"visits,omitempty" doc:"Journal des arrêts (heures réelles, arrêts imprévus)"`
+	Stops    []DepartureStop `json:"stops,omitempty" doc:"Arrêts et heures prévues"`
+	Crew     []CrewMember    `json:"crew,omitempty" doc:"Contrôleur, chauffeur et autres membres"`
+	Visits   []StopVisitView `json:"visits,omitempty" doc:"Journal des arrêts (heures réelles, arrêts imprévus)"`
+	TrackURL string          `json:"track_url,omitempty" doc:"Lien public de suivi (fiche du départ), à donner aux voyageurs"`
 }
 
 // ---------------------------------------------------------------- Plan de sièges
@@ -483,6 +487,9 @@ func (h *Handler) registerAdmin(api huma.API) {
 				if err != nil {
 					return err
 				}
+				if err := requireOrigin(p, route.OriginAgencyID); err != nil {
+					return err
+				}
 				if !route.IsActive {
 					return huma.Error422UnprocessableEntity("Cette ligne est désactivée")
 				}
@@ -577,6 +584,9 @@ func (h *Handler) registerAdmin(api huma.API) {
 					return huma.Error422UnprocessableEntity("Ligne inconnue")
 				}
 				if err != nil {
+					return err
+				}
+				if err := requireOrigin(p, route.OriginAgencyID); err != nil {
 					return err
 				}
 				if !route.IsActive {
@@ -701,6 +711,7 @@ func (h *Handler) registerAdmin(api huma.API) {
 						out.Body.Departure = x
 					}
 				}
+				out.Body.Departure.TrackURL = h.TrackURL(d)
 				if out.Body.Departure.Stops, err = LoadStops(ctx, q, d.ID); err != nil {
 					return err
 				}
@@ -749,6 +760,9 @@ func (h *Handler) registerAdmin(api huma.API) {
 					return apix.NotFound("Départ")
 				}
 				if err != nil {
+					return err
+				}
+				if err := requireScope(ctx, q, p, before.ID); err != nil {
 					return err
 				}
 				if before.Status != "scheduled" && before.Status != "boarding" {
@@ -873,6 +887,14 @@ func (h *Handler) registerAdmin(api huma.API) {
 			}
 		}, error) {
 			p := auth.MustFromContext(ctx)
+			if in.Body.Status == "cancelled" && !p.Can(auth.PermDeparturesCancel) {
+				return nil, huma.Error403Forbidden("Vous n'avez pas le droit d'annuler un départ")
+			}
+			if err := h.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
+				return requireScope(ctx, q, p, in.ID)
+			}); err != nil {
+				return nil, apix.Err(err)
+			}
 			d, n, err := h.ChangeStatus(ctx, p, in.ID, in.Body.Status, in.Body.Reason)
 			if err != nil {
 				return nil, apix.Err(err)
@@ -903,6 +925,9 @@ func (h *Handler) registerAdmin(api huma.API) {
 					return apix.NotFound("Départ")
 				}
 				if err != nil {
+					return err
+				}
+				if err := requireScope(ctx, q, p, d.ID); err != nil {
 					return err
 				}
 				// Un blocage vaut pour tout le trajet : le siège doit être libre sur tous les tronçons.
@@ -942,6 +967,9 @@ func (h *Handler) registerAdmin(api huma.API) {
 		}) (*struct{}, error) {
 			p := auth.MustFromContext(ctx)
 			err := h.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
+				if err := requireScope(ctx, q, p, in.ID); err != nil {
+					return err
+				}
 				if err := q.UnblockDepartureSeat(ctx, store.UnblockDepartureSeatParams{DepartureID: in.ID, SeatCellID: in.SeatID, CompanyID: p.CompanyID}); err != nil {
 					return err
 				}
@@ -952,12 +980,32 @@ func (h *Handler) registerAdmin(api huma.API) {
 		})
 }
 
+// requireOrigin : on n'agit que sur les départs qui partent de son agence
+// (sauf droit « Agir sur toutes les agences »).
+func requireOrigin(p auth.Principal, origin uuid.UUID) error {
+	if p.CanUseAgency(origin) {
+		return nil
+	}
+	return huma.Error403Forbidden("Vous ne pouvez agir que sur les départs de votre agence")
+}
+
+func requireScope(ctx context.Context, q *store.Queries, p auth.Principal, departureID uuid.UUID) error {
+	origin, err := q.GetDepartureOriginAgency(ctx, departureID)
+	if database.IsNotFound(err) {
+		return apix.NotFound("Départ")
+	}
+	if err != nil {
+		return err
+	}
+	return requireOrigin(p, origin)
+}
+
 // ListForStaff renvoie les départs avec leurs compteurs (vendus, embarqués).
 func ListForStaff(ctx context.Context, q *store.Queries, params store.ListDeparturesParams) ([]AdminDeparture, error) {
 	rows, err := q.ListDepartures(ctx, params)
 	out := make([]AdminDeparture, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, AdminDeparture{ID: r.ID, RouteID: r.RouteID, RouteName: r.RouteName, BusID: r.BusID, PlateNumber: r.PlateNumber,
+		out = append(out, AdminDeparture{ID: r.ID, RouteID: r.RouteID, RouteName: r.RouteName, OriginAgency: &r.OriginAgencyID, BusID: r.BusID, PlateNumber: r.PlateNumber,
 			DepartureAt: r.DepartureAt, ArrivalEta: r.ArrivalEta, BasePrice: r.BasePrice, Status: r.Status,
 			DriverID: r.DriverID, AgentID: r.AgentID, Notes: r.Notes, ScheduleID: r.ScheduleID, Modified: r.ScheduleOverride, SeatCount: r.SeatCount, SoldSeats: r.SoldSeats, BoardedSeats: r.BoardedSeats, PeakSeats: r.PeakSeats})
 	}

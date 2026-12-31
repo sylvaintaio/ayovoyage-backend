@@ -38,6 +38,8 @@ type Principal struct {
 	AgencyID  *uuid.UUID // personnel rattaché à une agence
 	Role      string     // personnel uniquement
 	MFAAt     *time.Time // dernière vérification du code de double authentification
+	// Perms : droits effectifs (rôle, réglages de la compagnie, exceptions de la personne), chargés à chaque requête.
+	Perms map[string]bool
 }
 
 // MFAExempt : rôles qui n'utilisent que l'application Agent, sur un terminal

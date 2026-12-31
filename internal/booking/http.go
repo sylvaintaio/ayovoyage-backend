@@ -565,6 +565,9 @@ func (s *Service) Register(api huma.API) {
 				if err != nil {
 					return err
 				}
+				if err := RequireAgencyScope(ctx, q, p, b.ID); err != nil {
+					return err
+				}
 				if err := s.Cancel(ctx, tx, q, b, CancelOptions{Reason: in.Body.Reason, ByStaff: true, WaiveFee: in.Body.WaiveFee}); err != nil {
 					return err
 				}
@@ -596,7 +599,7 @@ func (s *Service) counterActor(ctx context.Context, agencyID *uuid.UUID, waiveFe
 	if agencyID == nil {
 		return changeActor{}, huma.Error422UnprocessableEntity("Agence d'encaissement requise (agency_id)")
 	}
-	if p.Role != auth.RoleCompanyAdmin && (p.AgencyID == nil || *p.AgencyID != *agencyID) {
+	if !p.CanUseAgency(*agencyID) {
 		return changeActor{}, huma.Error403Forbidden("Vous ne pouvez encaisser que pour votre agence")
 	}
 	err := s.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {

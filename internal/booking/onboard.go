@@ -56,6 +56,81 @@ type OnboardSeller struct {
 	DeviceID  *uuid.UUID
 }
 
+// SyncOfflineSale enregistre une vente faite sans réseau. L'argent est déjà encaissé et le voyageur à bord :
+// une vente impossible à placer n'est jamais rejetée, elle devient une anomalie à régulariser.
+// refusal : motif connu d'avance (le vendeur n'est plus le contrôleur du départ…), vide sinon.
+func (s *Service) SyncOfflineSale(ctx context.Context, tx pgx.Tx, q *store.Queries, seller OnboardSeller, d store.Departure,
+	in OnboardSaleInput, refusal string) (OnboardSaleResult, error) {
+	if refusal != "" {
+		if res, done, err := s.alreadySent(ctx, q, seller.Principal, in); done || err != nil {
+			return res, err
+		}
+		return s.recordIssue(ctx, q, seller.Principal, d, in, refusal)
+	}
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return OnboardSaleResult{}, err
+	}
+	res, err := s.SellOnboard(ctx, sp, q.WithTx(sp), seller, d, in)
+	if err == nil {
+		return res, sp.Commit(ctx)
+	}
+	_ = sp.Rollback(ctx)
+	var se huma.StatusError
+	if errors.As(apix.Err(err), &se) && se.GetStatus() >= 400 && se.GetStatus() < 500 && ctx.Err() == nil {
+		return s.recordIssue(ctx, q, seller.Principal, d, in, "Vente faite sans réseau, à régulariser : "+se.Error())
+	}
+	return res, err
+}
+
+// recordIssue garde la trace d'une vente encaissée qui n'a pas pu donner de billet.
+func (s *Service) recordIssue(ctx context.Context, q *store.Queries, p auth.Principal, d store.Departure, in OnboardSaleInput,
+	reason string) (OnboardSaleResult, error) {
+	res := OnboardSaleResult{ClientSaleID: in.ClientSaleID, Result: "issue", Message: reason}
+	soldAt := in.SoldAt
+	if soldAt.IsZero() || soldAt.After(time.Now()) {
+		soldAt = time.Now()
+	}
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return res, err
+	}
+	if _, err := q.InsertOnboardSaleIssue(ctx, store.InsertOnboardSaleIssueParams{CompanyID: d.CompanyID, DepartureID: d.ID,
+		StaffID: p.ID, ClientSaleID: in.ClientSaleID, Reason: reason, Amount: in.Collected, Payload: payload, SoldAt: soldAt}); err != nil {
+		return res, err
+	}
+	return res, apix.Audit(ctx, q, &p.CompanyID, "booking.onboard_issue", "departure", d.ID.String(), nil,
+		map[string]any{"client_sale_id": in.ClientSaleID, "amount": in.Collected, "reason": reason})
+}
+
+// alreadySent : vente déjà reçue (renvoi après une coupure).
+func (s *Service) alreadySent(ctx context.Context, q *store.Queries, p auth.Principal, in OnboardSaleInput) (OnboardSaleResult, bool, error) {
+	res := OnboardSaleResult{ClientSaleID: in.ClientSaleID}
+	if b, err := q.GetBookingByClientSale(ctx, store.GetBookingByClientSaleParams{StaffID: &p.ID, ClientSaleID: &in.ClientSaleID}); err == nil {
+		detail, err := LoadDetail(ctx, q, b.ID)
+		if err != nil {
+			return res, false, err
+		}
+		res.Result, res.Message, res.Booking = "duplicate", "Vente déjà enregistrée", &detail
+		// Mobile Money lancé avant la coupure : toujours en attente de paiement.
+		if b.Status == "pending" {
+			res.Result, res.Message = "awaiting_payment", "En attente du paiement Mobile Money"
+		}
+		return res, true, nil
+	} else if !database.IsNotFound(err) {
+		return res, false, err
+	}
+	issue, err := q.GetOnboardSaleIssue(ctx, store.GetOnboardSaleIssueParams{StaffID: p.ID, ClientSaleID: in.ClientSaleID})
+	if err == nil {
+		res.Result, res.Message = "issue", issue.Reason
+		return res, true, nil
+	}
+	if database.IsNotFound(err) {
+		err = nil
+	}
+	return res, false, err
+}
+
 // SellOnboard enregistre une vente à bord dans la transaction de l'appelant : réservation confirmée,
 // espèces encaissées par le contrôleur, billets émis et embarqués aussitôt (le voyageur est à bord).
 // Hors connexion, si le siège a été pris entre-temps, un autre est attribué ; s'il n'y en a plus,
@@ -66,21 +141,8 @@ func (s *Service) SellOnboard(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 	res := OnboardSaleResult{ClientSaleID: in.ClientSaleID}
 
 	// Renvoi après une coupure : la vente est déjà enregistrée.
-	if b, err := q.GetBookingByClientSale(ctx, store.GetBookingByClientSaleParams{StaffID: &p.ID, ClientSaleID: &in.ClientSaleID}); err == nil {
-		detail, err := LoadDetail(ctx, q, b.ID)
-		if err != nil {
-			return res, err
-		}
-		res.Result, res.Message, res.Booking = "duplicate", "Vente déjà enregistrée", &detail
-		return res, nil
-	} else if !database.IsNotFound(err) {
-		return res, err
-	}
-	if issue, err := q.GetOnboardSaleIssue(ctx, store.GetOnboardSaleIssueParams{StaffID: p.ID, ClientSaleID: in.ClientSaleID}); err == nil {
-		res.Result, res.Message = "issue", issue.Reason
-		return res, nil
-	} else if !database.IsNotFound(err) {
-		return res, err
+	if sent, done, err := s.alreadySent(ctx, q, p, in); done || err != nil {
+		return sent, err
 	}
 
 	soldAt := in.SoldAt
@@ -139,18 +201,7 @@ func (s *Service) SellOnboard(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 		b, err = s.createInSavepoint(ctx, tx, q, cc, create)
 	}
 	if conflict(err) && in.Offline {
-		payload, _ := json.Marshal(in)
-		reason := "Plus aucun siège libre sur ce tronçon : vente faite sans réseau, à régulariser"
-		if _, err := q.InsertOnboardSaleIssue(ctx, store.InsertOnboardSaleIssueParams{CompanyID: d.CompanyID, DepartureID: d.ID,
-			StaffID: p.ID, ClientSaleID: in.ClientSaleID, Reason: reason, Amount: in.Collected, Payload: payload, SoldAt: soldAt}); err != nil {
-			return res, err
-		}
-		if err := apix.Audit(ctx, q, &p.CompanyID, "booking.onboard_issue", "departure", d.ID.String(), nil,
-			map[string]any{"client_sale_id": in.ClientSaleID, "amount": in.Collected}); err != nil {
-			return res, err
-		}
-		res.Result, res.Message, res.SeatChanged = "issue", reason, false
-		return res, nil
+		return s.recordIssue(ctx, q, p, d, in, "Plus aucun siège libre sur ce tronçon : vente faite sans réseau, à régulariser")
 	}
 	if err != nil {
 		return res, err
@@ -172,6 +223,7 @@ func (s *Service) SellOnboard(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 		return res, nil
 	}
 
+	var paid *store.Payment
 	if b.TotalAmount > 0 {
 		pay, err := q.InsertPayment(ctx, store.InsertPaymentParams{
 			CompanyID: b.CompanyID, BookingID: &b.ID, Provider: "cash", Method: "cash", Amount: b.TotalAmount,
@@ -181,11 +233,12 @@ func (s *Service) SellOnboard(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 		if err != nil {
 			return res, err
 		}
-		if _, err := q.MarkPaymentSucceeded(ctx, pay.ID); err != nil {
+		if pay, err = q.MarkPaymentSucceeded(ctx, pay.ID); err != nil {
 			return res, err
 		}
+		paid = &pay
 	}
-	if _, err := s.ConfirmPaid(ctx, tx, q, b.ID); err != nil {
+	if _, err := s.ConfirmPaid(ctx, tx, q, b.ID, paid); err != nil {
 		return res, err
 	}
 	if err := q.SetBookingClientSale(ctx, store.SetBookingClientSaleParams{ID: b.ID, ClientSaleID: &in.ClientSaleID, SoldOffline: in.Offline}); err != nil {

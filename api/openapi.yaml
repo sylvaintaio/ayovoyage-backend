@@ -144,6 +144,9 @@ components:
           type: string
         notes:
           type: string
+        origin_agency_id:
+          description: Agence d'où part le car (périmètre d'un chef d'agence)
+          type: string
         peak_seats:
           description: "Charge maximale sur un tronçon : places libres = seat_count - peak_seats (sold_seats compte les passagers, revente comprise)"
           format: int32
@@ -179,6 +182,9 @@ components:
           items:
             $ref: "#/components/schemas/DepartureStop"
           type: array
+        track_url:
+          description: Lien public de suivi (fiche du départ), à donner aux voyageurs
+          type: string
         visits:
           description: Journal des arrêts (heures réelles, arrêts imprévus)
           items:
@@ -1043,6 +1049,30 @@ components:
       required:
         - id
         - reference
+      type: object
+    BookingReview:
+      additionalProperties: false
+      properties:
+        allowed:
+          description: Voyage fait (arrêt de descente atteint), depuis moins de 14 jours, pas encore noté
+          type: boolean
+        first_name:
+          type: string
+        has_controller:
+          description: Le contrôleur peut être noté
+          type: boolean
+        has_driver:
+          description: Le chauffeur peut être noté
+          type: boolean
+        reviewed:
+          description: Avis déjà donné
+          type: boolean
+      required:
+        - allowed
+        - reviewed
+        - first_name
+        - has_driver
+        - has_controller
       type: object
     BookingTicket:
       additionalProperties: false
@@ -2489,6 +2519,36 @@ components:
         - staff_id
         - role
       type: object
+    CrewRating:
+      additionalProperties: false
+      properties:
+        average:
+          format: double
+          type: number
+        full_name:
+          type: string
+        negative:
+          description: Notes de 1 ou 2
+          format: int32
+          type: integer
+        role:
+          enum:
+            - driver
+            - controller
+          type: string
+        staff_id:
+          type: string
+        total:
+          format: int32
+          type: integer
+      required:
+        - staff_id
+        - full_name
+        - role
+        - total
+        - average
+        - negative
+      type: object
     CustomerParcel:
       additionalProperties: false
       properties:
@@ -3271,6 +3331,12 @@ components:
           type: boolean
         first_name:
           type: string
+        has_controller:
+          description: Le contrôleur peut être noté
+          type: boolean
+        has_driver:
+          description: Le chauffeur peut être noté
+          type: boolean
         origin_city:
           type: string
         reference:
@@ -3287,6 +3353,8 @@ components:
         - first_name
         - reviewed
         - expired
+        - has_driver
+        - has_controller
       type: object
     Invoice:
       additionalProperties: false
@@ -3587,6 +3655,9 @@ components:
         boarded:
           format: int64
           type: integer
+        controller:
+          description: "Je suis le contrôleur du départ (ou administrateur) : arrêts et caisse à bord"
+          type: boolean
         departure_id:
           type: string
         expected:
@@ -3600,7 +3671,7 @@ components:
           type: integer
         onboard:
           $ref: "#/components/schemas/OnboardKit"
-          description: "Contrôleur : places et prix pour vendre à bord, même sans réseau"
+          description: "Contrôleur avec le droit onboard.sell : places et prix pour vendre à bord, même sans réseau"
         passengers:
           items:
             $ref: "#/components/schemas/ManifestEntry"
@@ -3610,6 +3681,9 @@ components:
           items:
             $ref: "#/components/schemas/DepartureStop"
           type: array
+        track_url:
+          description: Lien public de suivi, à montrer aux voyageurs (QR code)
+          type: string
         visits:
           description: Journal des arrêts déjà déclarés
           items:
@@ -3623,6 +3697,7 @@ components:
         - passengers
         - stops
         - visits
+        - controller
         - generated_at
       type: object
     ManifestEntry:
@@ -4098,14 +4173,28 @@ components:
           type: integer
         handover:
           $ref: "#/components/schemas/CashHandover"
+          description: Dernière remise ; absente s'il reste de l'argent à remettre
+        handovers:
+          description: Toutes les remises (un complément est possible si des ventes arrivent après la première)
+          items:
+            $ref: "#/components/schemas/CashHandover"
+          type: array
         issues:
           items:
             $ref: "#/components/schemas/OnboardIssue"
           type: array
+        issues_cash:
+          description: Espèces de ventes en anomalie non régularisées (comprises dans le reste à remettre)
+          format: int64
+          type: integer
         quota_seats:
           items:
             $ref: "#/components/schemas/OnboardSeat"
           type: array
+        remaining_cash:
+          description: Reste à remettre à l'agence
+          format: int64
+          type: integer
         sales:
           items:
             $ref: "#/components/schemas/OnboardSale"
@@ -4119,6 +4208,9 @@ components:
         - cash
         - sales_count
         - issues
+        - handovers
+        - issues_cash
+        - remaining_cash
       type: object
     OpeningHours:
       additionalProperties: false
@@ -4793,6 +4885,42 @@ components:
         - status
         - created_at
       type: object
+    PermissionInfo:
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+        description:
+          type: string
+        group:
+          type: string
+        label:
+          type: string
+        sensitive:
+          description: Jamais accordé aux rôles de l'application Agent (sans double authentification)
+          type: boolean
+      required:
+        - code
+        - group
+        - label
+        - description
+        - sensitive
+      type: object
+    PermissionMatrix:
+      additionalProperties: false
+      properties:
+        permissions:
+          items:
+            $ref: "#/components/schemas/PermissionInfo"
+          type: array
+        roles:
+          items:
+            $ref: "#/components/schemas/RolePermissions"
+          type: array
+      required:
+        - permissions
+        - roles
+      type: object
     PricingRule:
       additionalProperties: false
       properties:
@@ -5340,6 +5468,46 @@ components:
         - created_at
         - steps
       type: object
+    PublicTrip:
+      additionalProperties: false
+      properties:
+        company_name:
+          type: string
+        delay_minutes:
+          format: int64
+          type: integer
+        departure_at:
+          format: date-time
+          type: string
+        departure_status:
+          type: string
+        destination_city:
+          type: string
+        origin_city:
+          type: string
+        stops:
+          items:
+            $ref: "#/components/schemas/DepartureStop"
+          type: array
+        updated_at:
+          format: date-time
+          type: string
+        visits:
+          description: Arrêts déclarés par le contrôleur (heures et motif seulement)
+          items:
+            $ref: "#/components/schemas/StopVisitView"
+          type: array
+      required:
+        - company_name
+        - origin_city
+        - destination_city
+        - departure_at
+        - departure_status
+        - stops
+        - visits
+        - delay_minutes
+        - updated_at
+      type: object
     PushDeviceInput:
       additionalProperties: false
       properties:
@@ -5510,6 +5678,9 @@ components:
         decided_at:
           format: date-time
           type: string
+        duplicate:
+          description: "Paiement en trop : la réservation reste confirmée"
+          type: boolean
         id:
           type: string
         payment_id:
@@ -5542,6 +5713,7 @@ components:
         - reason
         - status
         - requested_by_type
+        - duplicate
         - created_at
       type: object
     Regenerate-my-recovery-codesResponse:
@@ -5663,11 +5835,24 @@ components:
           type: integer
         comment:
           type: string
+        controller:
+          format: int32
+          type: integer
+        controller_name:
+          type: string
         created_at:
           format: date-time
           type: string
+        crew_comment:
+          description: "Interne : jamais publié"
+          type: string
         departure_at:
           format: date-time
+          type: string
+        driver:
+          format: int32
+          type: integer
+        driver_name:
           type: string
         hidden_reason:
           type: string
@@ -5735,6 +5920,22 @@ components:
         comment:
           maxLength: 1000
           type: string
+        controller:
+          description: Contrôleur ; ignoré si le départ n'en a pas
+          format: int32
+          maximum: 5
+          minimum: 1
+          type: integer
+        crew_comment:
+          description: Remarque sur l'équipage, réservée à la compagnie, jamais publiée
+          maxLength: 1000
+          type: string
+        driver:
+          description: Chauffeur ; ignoré si le départ n'en a pas
+          format: int32
+          maximum: 5
+          minimum: 1
+          type: integer
         publish_consent:
           description: Accord pour publier l'avis avec le prénom et la ville
           type: boolean
@@ -5760,6 +5961,11 @@ components:
     ReviewList:
       additionalProperties: false
       properties:
+        crew:
+          description: Notes de l'équipage, 90 derniers jours, les moins bien notés d'abord
+          items:
+            $ref: "#/components/schemas/CrewRating"
+          type: array
         reviews:
           items:
             $ref: "#/components/schemas/Review"
@@ -5769,6 +5975,7 @@ components:
           description: 30 derniers jours
       required:
         - stats
+        - crew
         - reviews
       type: object
     ReviewStats:
@@ -5817,6 +6024,36 @@ components:
         - comfort
         - staff
         - cleanliness
+      type: object
+    RolePermissions:
+      additionalProperties: false
+      properties:
+        defaults:
+          description: Droits d'origine du rôle
+          items:
+            type: string
+          type: array
+        editable:
+          description: Faux pour l'administrateur, qui garde tous les droits
+          type: boolean
+        forbidden:
+          description: Droits qui ne peuvent pas être accordés à ce rôle
+          items:
+            type: string
+          type: array
+        permissions:
+          description: Droits accordés
+          items:
+            type: string
+          type: array
+        role:
+          type: string
+      required:
+        - role
+        - permissions
+        - defaults
+        - forbidden
+        - editable
       type: object
     Route:
       additionalProperties: false
@@ -6197,6 +6434,9 @@ components:
           format: date-time
           type: string
         notes:
+          type: string
+        origin_agency_id:
+          description: Agence d'où part le car (périmètre d'un chef d'agence)
           type: string
         plate_number:
           type: string
@@ -7169,6 +7409,47 @@ components:
           $ref: "#/components/schemas/SessionBody"
           description: Présent si aucune étape supplémentaire n'est requise
       type: object
+    StaffPermissions:
+      additionalProperties: false
+      properties:
+        effective:
+          description: Droits réellement applicables
+          items:
+            type: string
+          type: array
+        forbidden:
+          description: Droits qui ne peuvent pas être accordés à ce rôle
+          items:
+            type: string
+          type: array
+        granted:
+          description: Droits ajoutés à cette personne
+          items:
+            type: string
+          type: array
+        inherited:
+          description: Droits de son rôle
+          items:
+            type: string
+          type: array
+        revoked:
+          description: Droits retirés à cette personne
+          items:
+            type: string
+          type: array
+        role:
+          type: string
+        staff_id:
+          type: string
+      required:
+        - staff_id
+        - role
+        - inherited
+        - granted
+        - revoked
+        - effective
+        - forbidden
+      type: object
     StaffProfile:
       additionalProperties: false
       properties:
@@ -7182,6 +7463,10 @@ components:
           type: string
         id:
           type: string
+        permissions:
+          items:
+            type: string
+          type: array
         phone:
           type: string
         role:
@@ -7658,6 +7943,9 @@ components:
           type: integer
         departure_status:
           type: string
+        share_url:
+          description: Lien de suivi sans compte, à partager avec ses proches
+          type: string
         stops:
           items:
             $ref: "#/components/schemas/DepartureStop"
@@ -7678,6 +7966,7 @@ components:
         - visits
         - delay_minutes
         - updated_at
+        - share_url
       type: object
     Unassign-parcelRequest:
       additionalProperties: false
@@ -7907,6 +8196,34 @@ components:
       required:
         - full_name
       type: object
+    Update-role-permissionsRequest:
+      additionalProperties: false
+      properties:
+        permissions:
+          items:
+            type: string
+          maxItems: 100
+          type: array
+      required:
+        - permissions
+      type: object
+    Update-staff-permissionsRequest:
+      additionalProperties: false
+      properties:
+        granted:
+          items:
+            type: string
+          maxItems: 100
+          type: array
+        revoked:
+          items:
+            type: string
+          maxItems: 100
+          type: array
+      required:
+        - granted
+        - revoked
+      type: object
     Update-staffRequest:
       additionalProperties: false
       properties:
@@ -8034,7 +8351,7 @@ paths:
       tags:
         - Admin — Compagnie et agences
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`."
+      description: "Réservé au **personnel** — rôles : `company_admin`. Droit `network.manage`, réglable par la compagnie."
       operationId: create-agency
       requestBody:
         content:
@@ -8081,7 +8398,7 @@ paths:
         - Admin — Compagnie et agences
   /v1/admin/agencies/{id}:
     put:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `agencies.update`, réglable par la compagnie."
       operationId: update-agency
       parameters:
         - in: path
@@ -8134,7 +8451,7 @@ paths:
         - Admin — Compagnie et agences
   /v1/admin/attachments/{id}:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`. Droit `incidents.manage`, réglable par la compagnie."
       operationId: get-attachment
       parameters:
         - in: path
@@ -8189,7 +8506,7 @@ paths:
         - Réclamations
   /v1/admin/audit-logs:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`. Droit `audit.view`, réglable par la compagnie."
       operationId: list-audit-logs
       parameters:
         - description: Nombre d'éléments (max 100)
@@ -8274,7 +8591,7 @@ paths:
       description: |-
         `load` au chargement (refusé si le bagage est d'un autre départ), `unload` à l'arrivée, `deliver` à la remise au passager, `missing` s'il manque (une réclamation est ouverte), `found` s'il est retrouvé.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`. Droit `baggage.manage`, réglable par la compagnie.
       operationId: scan-baggage
       requestBody:
         content:
@@ -8321,7 +8638,7 @@ paths:
         - Bagages
   /v1/admin/baggage/{id}/label:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`. Droit `baggage.manage`, réglable par la compagnie."
       operationId: get-baggage-label
       parameters:
         - in: path
@@ -8379,7 +8696,7 @@ paths:
         - Bagages
   /v1/admin/bookings:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`. Droit `bookings.view`, réglable par la compagnie."
       operationId: list-bookings
       parameters:
         - description: Nombre d'éléments (max 100)
@@ -8489,7 +8806,7 @@ paths:
       description: |-
         `payment` : `cash` (défaut, téléphone facultatif : billet papier), `mobile_money` (transfert reçu sur le numéro de l'agence, `payment_reference` obligatoire et unique), `online` (réservation en attente ; l'agent lance ensuite le paiement sur le numéro du voyageur avec `POST /v1/admin/bookings/{id}/payments`), `later` (appel : places gardées 2 h, au plus tard 1 h avant le passage à l'arrêt de montée ; à encaisser avec « Encaisser » ou par paiement en ligne, sinon libérées). Encaissement rattaché à l'agence et au caissier. Le client est identifié par son téléphone : ses voyages comptent pour la fidélité. Le siège disparaît instantanément de l'application mobile et du site.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `bookings.sell`, réglable par la compagnie.
       operationId: create-counter-booking
       requestBody:
         content:
@@ -8583,7 +8900,7 @@ paths:
         - Admin — Réservations
   /v1/admin/bookings/{id}/baggage:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`. Droit `baggage.manage`, réglable par la compagnie."
       operationId: list-booking-baggage
       parameters:
         - in: path
@@ -8634,7 +8951,7 @@ paths:
       description: |-
         Génère une étiquette QR liée au passager, à la réservation et au départ. Au-delà du poids inclus sur la ligne (cumulé par passager), l'excédent est facturé au kilo (paramètre de la compagnie) et encaissé en espèces, sauf `waive_fee`.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`. Droit `baggage.manage`, réglable par la compagnie.
       operationId: check-baggage
       parameters:
         - in: path
@@ -8687,7 +9004,7 @@ paths:
         - Bagages
   /v1/admin/bookings/{id}/cancel:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `bookings.cancel`, réglable par la compagnie."
       operationId: cancel-booking
       parameters:
         - in: path
@@ -8743,7 +9060,7 @@ paths:
       description: |-
         Jusqu'au départ, sans limite de nombre. Le montant dû (différence + frais, frais offerts si `waive_fee`) est encaissé en espèces et la nouvelle réservation est confirmée immédiatement : les nouveaux billets sont émis, les anciens annulés.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `bookings.sell`, réglable par la compagnie.
       operationId: change-booking-counter
       parameters:
         - in: path
@@ -8796,7 +9113,7 @@ paths:
         - Admin — Réservations
   /v1/admin/bookings/{id}/change/departures:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `bookings.sell`, réglable par la compagnie."
       operationId: list-booking-change-departures
       parameters:
         - in: path
@@ -8852,7 +9169,7 @@ paths:
         - Admin — Réservations
   /v1/admin/bookings/{id}/change/quote:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `bookings.sell`, réglable par la compagnie."
       operationId: quote-booking-change-counter
       parameters:
         - in: path
@@ -8908,7 +9225,7 @@ paths:
       description: |-
         Réservation « payer en agence » (ou en ligne non encore payée) : encaissement en espèces ou Mobile Money, puis billets et facture émis comme pour une vente au guichet.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `bookings.sell`, réglable par la compagnie.
       operationId: collect-booking
       parameters:
         - in: path
@@ -8961,7 +9278,7 @@ paths:
         - Admin — Réservations
   /v1/admin/bookings/{id}/invoices:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`. Droit `invoices.view`, réglable par la compagnie."
       operationId: list-booking-invoices
       parameters:
         - in: path
@@ -9013,7 +9330,7 @@ paths:
       description: |-
         L'agent saisit le numéro Mobile Money du voyageur sur la page du fournisseur (`checkout_url`, ouverte sur son écran) : le voyageur confirme avec son code sur son propre téléphone, même un téléphone simple. Confirmation par webhook ; suivre le statut avec `GET /v1/admin/payments/{id}`.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`. Droit `bookings.sell`, réglable par la compagnie.
       operationId: create-staff-payment
       parameters:
         - in: path
@@ -9073,7 +9390,7 @@ paths:
         - Paiements
   /v1/admin/bookings/{id}/policy:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `bookings.sell`, réglable par la compagnie."
       operationId: get-booking-policy
       parameters:
         - in: path
@@ -9156,7 +9473,7 @@ paths:
       tags:
         - Admin — Flotte et lignes
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`."
+      description: "Réservé au **personnel** — rôles : `company_admin`. Droit `fleet.manage`, réglable par la compagnie."
       operationId: create-bus
       requestBody:
         content:
@@ -9203,7 +9520,7 @@ paths:
         - Admin — Flotte et lignes
   /v1/admin/buses/{id}:
     put:
-      description: "Réservé au **personnel** — rôles : `company_admin`."
+      description: "Réservé au **personnel** — rôles : `company_admin`. Droit `fleet.manage`, réglable par la compagnie."
       operationId: update-bus
       parameters:
         - in: path
@@ -9256,7 +9573,7 @@ paths:
         - Admin — Flotte et lignes
   /v1/admin/cash/closures:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`. Droit `cash.view`, réglable par la compagnie."
       operationId: list-cash-closures
       parameters:
         - explode: false
@@ -9326,7 +9643,7 @@ paths:
       description: |-
         Le montant attendu est recalculé par le serveur au moment de la clôture. Un commentaire est obligatoire en cas d'écart. Une seule clôture par agence et par jour, non modifiable (journal d'audit).
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `cash.manage`, réglable par la compagnie.
       operationId: close-cash
       requestBody:
         content:
@@ -9373,7 +9690,7 @@ paths:
         - Caisse
   /v1/admin/cash/summary:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`. Droit `cash.view`, réglable par la compagnie."
       operationId: get-cash-summary
       parameters:
         - description: "Par défaut : agence de l'agent"
@@ -9430,7 +9747,7 @@ paths:
         - Caisse
   /v1/admin/cities:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`."
+      description: "Réservé au **personnel** — rôles : `company_admin`. Droit `network.manage`, réglable par la compagnie."
       operationId: create-city
       requestBody:
         content:
@@ -9561,7 +9878,7 @@ paths:
         - Admin — Compagnie et agences
   /v1/admin/dashboard:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`. Droit `dashboard.view`, réglable par la compagnie."
       operationId: get-dashboard
       parameters:
         - description: "Par défaut : il y a 30 jours"
@@ -9658,7 +9975,7 @@ paths:
       description: |-
         Les départs sont créés automatiquement jusqu'à 60 jours à l'avance, au fil des jours. Avec `from_departure_id`, transforme un départ existant en départ régulier (ligne, bus, heure, tarif et équipage repris, modifiables dans la demande). `dry_run: true` renvoie l'aperçu sans rien enregistrer.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie.
       operationId: create-departure-schedule
       requestBody:
         content:
@@ -9708,7 +10025,7 @@ paths:
       description: |-
         Les départs à venir sans voyageur ni colis sont retirés ; les autres restent, comme des départs simples.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie.
       operationId: delete-departure-schedule
       parameters:
         - in: path
@@ -9757,7 +10074,7 @@ paths:
       description: |-
         Les départs à venir sans voyageur ni colis sont recréés avec les nouveaux réglages. Ceux déjà réservés, ou modifiés à la main, restent tels quels et sont listés dans `kept` (à modifier un par un si besoin). `active: false` suspend l'horaire. `dry_run: true` renvoie l'aperçu sans rien enregistrer.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie.
       operationId: update-departure-schedule
       parameters:
         - in: path
@@ -9895,7 +10212,7 @@ paths:
       description: |-
         Le plan de sièges du bus est figé sur le départ. L'heure d'arrivée est calculée depuis la durée de la ligne. Refusé si le bus est indisponible ou déjà affecté sur ce créneau.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie.
       operationId: create-departure
       requestBody:
         content:
@@ -9945,7 +10262,7 @@ paths:
       description: |-
         Exemple : tous les jours à 07:00 du 1er au 31. Heure du Bénin. 92 jours et 200 départs au plus par demande. Les dates passées ou où le bus est déjà affecté sont ignorées et listées dans `skipped`. `dry_run: true` renvoie l'aperçu sans rien créer.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie.
       operationId: create-recurring-departures
       requestBody:
         content:
@@ -10057,7 +10374,7 @@ paths:
       description: |-
         Un changement d'horaire déclenche une notification des voyageurs. Changer de bus : toujours possible vers un bus au même plan de sièges ; vers un autre plan, seulement tant qu'aucune place n'est vendue. Un départ d'horaire permanent modifié ici n'est plus changé par l'horaire.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie.
       operationId: update-departure
       parameters:
         - in: path
@@ -10110,7 +10427,7 @@ paths:
         - Admin — Départs
   /v1/admin/departures/{id}/baggage:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `boarding_agent`, `driver`. Droit `baggage.manage`, réglable par la compagnie."
       operationId: list-departure-baggage
       parameters:
         - in: path
@@ -10159,7 +10476,7 @@ paths:
         - Bagages
   /v1/admin/departures/{id}/blocked-seats:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie."
       operationId: block-departure-seat
       parameters:
         - in: path
@@ -10208,7 +10525,7 @@ paths:
         - Admin — Départs
   /v1/admin/departures/{id}/blocked-seats/{seat_id}:
     delete:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie."
       operationId: unblock-departure-seat
       parameters:
         - in: path
@@ -10256,7 +10573,7 @@ paths:
         - Admin — Départs
   /v1/admin/departures/{id}/onboard:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`. Droit `cash.view`, réglable par la compagnie."
       operationId: get-departure-onboard
       parameters:
         - in: path
@@ -10306,7 +10623,7 @@ paths:
       description: |-
         Ajoute des places libres (les moins chères, au fond du car) ou rend à la vente des places du quota jamais vendues. Le résultat peut compter moins de places que demandé si le car est plein.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie.
       operationId: set-onboard-quota
       parameters:
         - in: path
@@ -10360,9 +10677,9 @@ paths:
   /v1/admin/departures/{id}/onboard/handover:
     post:
       description: |-
-        L'agent qui reçoit l'argent saisit le montant compté ; un écart doit être expliqué. La remise entre dans la caisse du jour de l'agence. Une seule remise par départ.
+        L'agent qui reçoit l'argent saisit le montant compté ; un écart doit être expliqué. La remise entre dans la caisse du jour de l'agence. Une remise complémentaire est possible si des ventes faites sans réseau arrivent après la première.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `cash.manage`, réglable par la compagnie.
       operationId: hand-over-onboard-cash
       parameters:
         - in: path
@@ -10415,7 +10732,7 @@ paths:
         - Admin — Départs
   /v1/admin/departures/{id}/onboard/issues/{issue_id}/resolve:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie."
       operationId: resolve-onboard-issue
       parameters:
         - in: path
@@ -10473,7 +10790,7 @@ paths:
         - Admin — Départs
   /v1/admin/departures/{id}/parcels:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`. Droit `parcels.handle`, réglable par la compagnie."
       operationId: list-departure-parcels
       parameters:
         - in: path
@@ -10525,7 +10842,7 @@ paths:
       description: |-
         Transitions : scheduled → boarding → departed → arrived ; annulation possible avant le départ. L'annulation annule toutes les réservations et crée les demandes de remboursement intégral.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `departures.manage`, réglable par la compagnie.
       operationId: change-departure-status
       parameters:
         - in: path
@@ -10578,7 +10895,7 @@ paths:
         - Admin — Départs
   /v1/admin/devices:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `devices.manage`, réglable par la compagnie."
       operationId: list-devices
       responses:
         "200":
@@ -10617,7 +10934,7 @@ paths:
       description: |-
         L'identifiant renvoyé est saisi dans l'application Agent et envoyé dans l'en-tête `X-Device-ID`.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `devices.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: register-device
@@ -10669,7 +10986,7 @@ paths:
       description: |-
         Un terminal désactivé ne peut plus scanner ni synchroniser.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `devices.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: set-device-active
@@ -10724,7 +11041,7 @@ paths:
         - Admin — Personnel et terminaux
   /v1/admin/incidents:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`. Droit `incidents.manage`, réglable par la compagnie."
       operationId: list-incidents
       parameters:
         - description: Nombre d'éléments (max 100)
@@ -10812,7 +11129,7 @@ paths:
       description: |-
         Pour un client qui se présente en agence, ou un constat interne (colis endommagé, bagage manquant au déchargement).
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`. Droit `incidents.manage`, réglable par la compagnie.
       operationId: create-incident
       requestBody:
         content:
@@ -10859,7 +11176,7 @@ paths:
         - Réclamations
   /v1/admin/incidents/{id}:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`. Droit `incidents.manage`, réglable par la compagnie."
       operationId: get-incident
       parameters:
         - in: path
@@ -10908,7 +11225,7 @@ paths:
       description: |-
         Statut, priorité, responsable et résolution. Le déclarant est prévenu par SMS quand le dossier est résolu ou clos.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`. Droit `incidents.manage`, réglable par la compagnie.
       operationId: update-incident
       parameters:
         - in: path
@@ -10964,7 +11281,7 @@ paths:
       description: |-
         `public: true` : visible par le client (et envoyé par SMS) ; sinon note interne.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`, `cashier`. Droit `incidents.manage`, réglable par la compagnie.
       operationId: comment-incident
       parameters:
         - in: path
@@ -11017,7 +11334,7 @@ paths:
         - Réclamations
   /v1/admin/invoices:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`. Droit `invoices.view`, réglable par la compagnie."
       operationId: list-invoices
       parameters:
         - description: Nombre d'éléments (max 100)
@@ -11116,7 +11433,7 @@ paths:
       description: |-
         Pour le comptable : une ligne par facture ou avoir, séparateur point-virgule (Excel), montants en francs CFA.
 
-        Réservé au **personnel** — rôles : `company_admin`, `finance`.
+        Réservé au **personnel** — rôles : `company_admin`, `finance`. Droit `invoices.export`, réglable par la compagnie.
       operationId: export-invoices
       parameters:
         - explode: false
@@ -11178,7 +11495,7 @@ paths:
         - Factures
   /v1/admin/invoices/{id}:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`. Droit `invoices.view`, réglable par la compagnie."
       operationId: get-invoice
       parameters:
         - in: path
@@ -11228,7 +11545,7 @@ paths:
       description: |-
         PDF A4 en pièce jointe. Sans adresse : celle du client figurant sur la facture. L'envoi apparaît dans les messages du client.
 
-        Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`.
+        Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`. Droit `invoices.view`, réglable par la compagnie.
       operationId: email-invoice
       parameters:
         - in: path
@@ -11281,7 +11598,7 @@ paths:
         - Factures
   /v1/admin/invoices/{id}/pdf:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`. Droit `invoices.view`, réglable par la compagnie."
       operationId: get-invoice-pdf
       parameters:
         - in: path
@@ -11387,7 +11704,7 @@ paths:
       description: |-
         Remplace l'ensemble des niveaux. Les niveaux des clients sont recalculés à leur prochain voyage.
 
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `loyalty.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: update-loyalty-program
@@ -11439,7 +11756,7 @@ paths:
       description: |-
         Geste commercial ou correction. Motif obligatoire, action journalisée.
 
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `loyalty.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: adjust-loyalty-points
@@ -11488,7 +11805,7 @@ paths:
         - Admin — Fidélité
   /v1/admin/loyalty/stats:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`. Droit `loyalty.view`, réglable par la compagnie."
       operationId: get-loyalty-stats
       responses:
         "200":
@@ -11560,7 +11877,7 @@ paths:
         - Colis
     put:
       description: |-
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `parcels.tariffs`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: update-parcel-tariffs
@@ -11613,7 +11930,7 @@ paths:
         - Colis
   /v1/admin/parcels:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`. Droit `parcels.handle`, réglable par la compagnie."
       operationId: list-parcels
       parameters:
         - description: Nombre d'éléments (max 100)
@@ -11709,7 +12026,7 @@ paths:
       description: |-
         Prix calculé par le serveur selon la catégorie, le poids et la valeur déclarée. Port payé : encaissé en espèces (caisse de l'agence de dépôt). Port dû : encaissé à la remise. L'expéditeur et le destinataire sont prévenus par SMS.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`. Droit `parcels.desk`, réglable par la compagnie.
       operationId: create-parcel
       requestBody:
         content:
@@ -11756,7 +12073,7 @@ paths:
         - Colis
   /v1/admin/parcels/by-tracking/{tracking}:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`. Droit `parcels.handle`, réglable par la compagnie."
       operationId: find-parcel
       parameters:
         - in: path
@@ -11804,7 +12121,7 @@ paths:
         - Colis
   /v1/admin/parcels/quote:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`. Droit `parcels.desk`, réglable par la compagnie."
       operationId: quote-parcel
       requestBody:
         content:
@@ -11854,7 +12171,7 @@ paths:
       description: |-
         `load` : chargement dans le bus du départ indiqué (refusé si le colis est prévu sur un autre départ). `receive` : réception à l'arrivée dans l'agence de l'agent.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`. Droit `parcels.handle`, réglable par la compagnie.
       operationId: scan-parcel
       requestBody:
         content:
@@ -11901,7 +12218,7 @@ paths:
         - Colis
   /v1/admin/parcels/{id}:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`. Droit `parcels.handle`, réglable par la compagnie."
       operationId: get-parcel
       parameters:
         - in: path
@@ -11948,7 +12265,7 @@ paths:
         - Colis
   /v1/admin/parcels/{id}/assign:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`. Droit `parcels.desk`, réglable par la compagnie."
       operationId: assign-parcel
       parameters:
         - in: path
@@ -12000,7 +12317,7 @@ paths:
         - Colis
   /v1/admin/parcels/{id}/cancel:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `parcels.cancel`, réglable par la compagnie."
       operationId: cancel-parcel
       parameters:
         - in: path
@@ -12055,7 +12372,7 @@ paths:
       description: |-
         Code de retrait reçu par SMS (ou, à défaut, pièce d'identité contrôlée, journalisée) et signature obligatoires. Port dû : `collect_payment` encaisse le montant en espèces dans la caisse de l'agence.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`. Droit `parcels.desk`, réglable par la compagnie.
       operationId: deliver-parcel
       parameters:
         - in: path
@@ -12108,7 +12425,7 @@ paths:
         - Colis
   /v1/admin/parcels/{id}/departures:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`. Droit `parcels.desk`, réglable par la compagnie."
       operationId: list-parcel-departure-options
       parameters:
         - in: path
@@ -12157,7 +12474,7 @@ paths:
         - Colis
   /v1/admin/parcels/{id}/invoices:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`, `cashier`, `parcel_agent`. Droit `invoices.view`, réglable par la compagnie."
       operationId: list-parcel-invoices
       parameters:
         - in: path
@@ -12206,7 +12523,7 @@ paths:
         - Factures
   /v1/admin/parcels/{id}/label:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`, `boarding_agent`, `driver`. Droit `parcels.handle`, réglable par la compagnie."
       operationId: get-parcel-label
       parameters:
         - in: path
@@ -12264,7 +12581,7 @@ paths:
         - Colis
   /v1/admin/parcels/{id}/resend-code:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`. Droit `parcels.desk`, réglable par la compagnie."
       operationId: resend-parcel-code
       parameters:
         - in: path
@@ -12316,7 +12633,7 @@ paths:
         - Colis
   /v1/admin/parcels/{id}/return:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `parcel_agent`. Droit `parcels.return`, réglable par la compagnie."
       operationId: return-parcel
       parameters:
         - in: path
@@ -12368,7 +12685,7 @@ paths:
         - Colis
   /v1/admin/parcels/{id}/unassign:
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `parcel_agent`. Droit `parcels.desk`, réglable par la compagnie."
       operationId: unassign-parcel
       parameters:
         - in: path
@@ -12420,7 +12737,7 @@ paths:
         - Colis
   /v1/admin/pay-later-blocks/{phone}:
     delete:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `bookings.unblock`, réglable par la compagnie."
       operationId: lift-pay-later-block
       parameters:
         - in: path
@@ -12464,7 +12781,7 @@ paths:
         - Admin — Réservations
   /v1/admin/payments/{id}:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`, `boarding_agent`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`, `finance`, `boarding_agent`. Droit `bookings.sell`, réglable par la compagnie."
       operationId: get-staff-payment
       parameters:
         - in: path
@@ -12509,9 +12826,44 @@ paths:
       summary: Statut d'un paiement (vérifié auprès du fournisseur)
       tags:
         - Paiements
+  /v1/admin/permissions:
+    get:
+      description: "Réservé au **personnel** — rôles : `company_admin`."
+      operationId: list-permissions
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PermissionMatrix"
+          description: OK
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unauthorized
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Forbidden
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Internal Server Error
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      summary: Droits de chaque rôle
+      tags:
+        - Admin — Rôles et droits
   /v1/admin/pricing-rules:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`. Droit `promos.view`, réglable par la compagnie."
       operationId: list-pricing-rules
       responses:
         "200":
@@ -12548,7 +12900,7 @@ paths:
         - Promotions
     post:
       description: |-
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `promos.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: create-pricing-rule
@@ -12598,7 +12950,7 @@ paths:
   /v1/admin/pricing-rules/{id}:
     put:
       description: |-
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `promos.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: update-pricing-rule
@@ -12653,7 +13005,7 @@ paths:
         - Promotions
   /v1/admin/promo-codes:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`. Droit `promos.view`, réglable par la compagnie."
       operationId: list-promo-codes
       parameters:
         - description: Nombre d'éléments (max 100)
@@ -12731,7 +13083,7 @@ paths:
         - Promotions
     post:
       description: |-
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `promos.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: create-promo-code
@@ -12783,7 +13135,7 @@ paths:
       description: |-
         Pour un partenaire, un influenceur ou une campagne : N codes `PRÉFIXE-XXXXXX`, chacun utilisable une seule fois. Export CSV : `GET /v1/admin/promo-codes/export?batch_id=`.
 
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `promos.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: create-promo-batch
@@ -12832,7 +13184,7 @@ paths:
         - Promotions
   /v1/admin/promo-codes/export:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`. Droit `promos.view`, réglable par la compagnie."
       operationId: export-promo-codes
       parameters:
         - explode: false
@@ -12888,7 +13240,7 @@ paths:
   /v1/admin/promo-codes/{id}:
     put:
       description: |-
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `promos.manage`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: update-promo-code
@@ -12943,7 +13295,7 @@ paths:
         - Promotions
   /v1/admin/promo-codes/{id}/stats:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `finance`. Droit `promos.view`, réglable par la compagnie."
       operationId: get-promo-code-stats
       parameters:
         - in: path
@@ -12990,7 +13342,7 @@ paths:
         - Promotions
   /v1/admin/refunds:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`. Droit `refunds.decide`, réglable par la compagnie."
       operationId: list-refunds
       parameters:
         - description: Nombre d'éléments (max 100)
@@ -13069,7 +13421,7 @@ paths:
       description: |-
         Contrôle anti-fraude : au-delà du seuil fixé par la compagnie, seuls `company_admin` ou `finance` peuvent approuver, et jamais la personne qui a demandé le remboursement (principe des quatre yeux).
 
-        Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `finance`, `agency_manager`. Droit `refunds.decide`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: decide-refund
@@ -13127,7 +13479,7 @@ paths:
       description: |-
         À utiliser une fois l'argent renvoyé au client. Un versement en espèces est déduit de la caisse de l'agence (clôture de caisse) : `agency_id` est alors obligatoire, sauf si l'agent est rattaché à une agence.
 
-        Réservé au **personnel** — rôles : `company_admin`, `finance`.
+        Réservé au **personnel** — rôles : `company_admin`, `finance`. Droit `refunds.pay`, réglable par la compagnie.
 
         **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
       operationId: mark-refund-processed
@@ -13181,7 +13533,7 @@ paths:
         - Admin — Remboursements
   /v1/admin/reviews:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `reviews.moderate`, réglable par la compagnie."
       operationId: list-reviews
       parameters:
         - description: Nombre d'éléments (max 100)
@@ -13267,7 +13619,7 @@ paths:
       description: |-
         La modération ne modifie jamais le texte du voyageur : elle le publie ou le masque (motif). La réponse de la compagnie est publiée sous l'avis.
 
-        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`.
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `reviews.moderate`, réglable par la compagnie.
       operationId: moderate-review
       parameters:
         - in: path
@@ -13314,6 +13666,71 @@ paths:
       summary: Publier, masquer ou répondre à un avis
       tags:
         - Avis
+  /v1/admin/roles/{role}/permissions:
+    put:
+      description: |-
+        Liste complète des droits accordés au rôle. Effet immédiat pour toutes les personnes de ce rôle, sauf leurs exceptions personnelles. Envoyer `defaults` rétablit les droits d'origine.
+
+        Réservé au **personnel** — rôles : `company_admin`.
+
+        **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
+      operationId: update-role-permissions
+      parameters:
+        - in: path
+          name: role
+          required: true
+          schema:
+            enum:
+              - agency_manager
+              - cashier
+              - boarding_agent
+              - driver
+              - parcel_agent
+              - finance
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Update-role-permissionsRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PermissionMatrix"
+          description: OK
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unauthorized
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Forbidden
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Internal Server Error
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      summary: Régler les droits d'un rôle
+      tags:
+        - Admin — Rôles et droits
   /v1/admin/routes:
     get:
       description: Réservé au **personnel** (tous rôles).
@@ -13352,7 +13769,7 @@ paths:
       tags:
         - Admin — Flotte et lignes
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`."
+      description: "Réservé au **personnel** — rôles : `company_admin`. Droit `routes.manage`, réglable par la compagnie."
       operationId: create-route
       requestBody:
         content:
@@ -13402,7 +13819,7 @@ paths:
       description: |-
         Les nouveaux arrêts, tarifs et grille s'appliquent aux départs créés ensuite : les départs existants gardent leurs arrêts et les billets vendus ne changent pas. Sans `stops`, les arrêts sont conservés.
 
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `routes.manage`, réglable par la compagnie.
       operationId: update-route
       parameters:
         - in: path
@@ -13491,7 +13908,7 @@ paths:
       tags:
         - Admin — Flotte et lignes
     post:
-      description: "Réservé au **personnel** — rôles : `company_admin`."
+      description: "Réservé au **personnel** — rôles : `company_admin`. Droit `fleet.manage`, réglable par la compagnie."
       operationId: create-seat-category
       requestBody:
         content:
@@ -13538,7 +13955,7 @@ paths:
         - Admin — Flotte et lignes
   /v1/admin/seat-categories/{id}:
     put:
-      description: "Réservé au **personnel** — rôles : `company_admin`."
+      description: "Réservé au **personnel** — rôles : `company_admin`. Droit `fleet.manage`, réglable par la compagnie."
       operationId: update-seat-category
       parameters:
         - in: path
@@ -13630,7 +14047,7 @@ paths:
       description: |-
         Le plan est une grille. Chaque case non vide est un siège, une allée, le poste chauffeur, une porte ou des toilettes. Chaque siège a un numéro, une catégorie (VIP/Premium/Standard) et éventuellement un supplément propre.
 
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `fleet.manage`, réglable par la compagnie.
       operationId: create-seat-layout
       requestBody:
         content:
@@ -13726,7 +14143,7 @@ paths:
       description: |-
         Refusé (409) si le plan est déjà utilisé par un départ : créez alors une nouvelle version du plan.
 
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `fleet.manage`, réglable par la compagnie.
       operationId: update-seat-layout
       parameters:
         - in: path
@@ -13779,7 +14196,7 @@ paths:
         - Admin — Flotte et lignes
   /v1/admin/staff:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`. Droit `staff.view`, réglable par la compagnie."
       operationId: list-staff
       responses:
         "200":
@@ -14023,6 +14440,110 @@ paths:
       summary: Réinitialiser le mot de passe d'un compte
       tags:
         - Admin — Personnel et terminaux
+  /v1/admin/staff/{id}/permissions:
+    get:
+      description: "Réservé au **personnel** — rôles : `company_admin`."
+      operationId: get-staff-permissions
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffPermissions"
+          description: OK
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unauthorized
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Forbidden
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Internal Server Error
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      summary: Droits d'une personne
+      tags:
+        - Admin — Rôles et droits
+    put:
+      description: |-
+        `granted` et `revoked` s'ajoutent aux droits de son rôle et l'emportent sur eux. Listes vides : droits du rôle seul.
+
+        Réservé au **personnel** — rôles : `company_admin`.
+
+        **Action sensible** : code de double authentification exigé (vérifié depuis moins de 15 minutes).
+      operationId: update-staff-permissions
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Update-staff-permissionsRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffPermissions"
+          description: OK
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unauthorized
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Forbidden
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Internal Server Error
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      summary: Régler les exceptions d'une personne
+      tags:
+        - Admin — Rôles et droits
   /v1/admin/stop-points:
     get:
       description: Réservé au **personnel** (tous rôles).
@@ -14064,7 +14585,7 @@ paths:
       description: |-
         Les agences ont déjà leur point d'arrêt, créé automatiquement.
 
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `network.manage`, réglable par la compagnie.
       operationId: create-stop-point
       requestBody:
         content:
@@ -14114,7 +14635,7 @@ paths:
       description: |-
         La ville et l'agence liée ne changent pas (les billets déjà vendus y font référence). Un point d'arrêt désactivé n'est plus proposé pour les nouvelles lignes.
 
-        Réservé au **personnel** — rôles : `company_admin`.
+        Réservé au **personnel** — rôles : `company_admin`. Droit `network.manage`, réglable par la compagnie.
       operationId: update-stop-point
       parameters:
         - in: path
@@ -14167,7 +14688,7 @@ paths:
         - Admin — Compagnie et agences
   /v1/admin/tickets/{id}/pdf:
     get:
-      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`."
+      description: "Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `cashier`. Droit `bookings.sell`, réglable par la compagnie."
       operationId: get-ticket-pdf-staff
       parameters:
         - in: path
@@ -14375,7 +14896,7 @@ paths:
   /v1/agent/departures/{id}/sales:
     post:
       description: |-
-        Réservé au contrôleur du départ (et à l'administrateur), depuis un terminal enregistré. Prix fixe du trajet (sans remise), espèces encaissées par le contrôleur, billets émis et embarqués aussitôt. `client_sale_id` rend l'envoi idempotent. Sans réseau (`offline`), seules les places du quota sont vendues ; si l'une a été prise entre-temps, une autre place libre est attribuée, sinon la vente est enregistrée en anomalie (`issue`).
+        Réservé au contrôleur du départ qui a le droit `onboard.sell` (et à l'administrateur), depuis un terminal enregistré. Prix fixe du trajet (sans remise), espèces encaissées par le contrôleur, billets émis et embarqués aussitôt. `client_sale_id` rend l'envoi idempotent. Sans réseau (`offline`), seules les places du quota sont vendues ; si l'une a été prise entre-temps, une autre place libre est attribuée ; sinon, ou si la vente arrive trop tard, elle est enregistrée en anomalie (`issue`) : une vente encaissée sans réseau n'est jamais refusée.
 
         Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `boarding_agent`, `driver`.
       operationId: record-onboard-sales
@@ -16129,6 +16650,104 @@ paths:
       summary: Conditions d'annulation et de modification
       tags:
         - Réservations
+  /v1/bookings/{id}/review:
+    get:
+      description: Réservé aux **clients** connectés.
+      operationId: get-my-booking-review
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingReview"
+          description: OK
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unauthorized
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Forbidden
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Internal Server Error
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      summary: Puis-je noter ce voyage ?
+      tags:
+        - Avis
+    post:
+      description: |-
+        Possible dès que le car a atteint l'arrêt de descente du voyageur, pendant 14 jours. Mêmes règles que `submit-review`.
+
+        Réservé aux **clients** connectés.
+      operationId: submit-my-booking-review
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewInput"
+        required: true
+      responses:
+        "204":
+          description: No Content
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unauthorized
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Forbidden
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Internal Server Error
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      summary: Noter son voyage depuis son compte
+      tags:
+        - Avis
   /v1/bookings/{id}/trip:
     get:
       description: |-
@@ -17949,7 +18568,7 @@ paths:
       tags:
         - Avis
     post:
-      description: Un avis par réservation. Une note globale de 2 ou moins ouvre une réclamation traitée par le service client. L'avis n'est publié sur le site qu'avec l'accord du voyageur et après modération.
+      description: Un avis par réservation. Une note de 2 ou moins (globale, chauffeur ou contrôleur) ouvre une réclamation traitée par le service client. L'avis n'est publié sur le site qu'avec l'accord du voyageur et après modération.
       operationId: submit-review
       parameters:
         - in: path
@@ -18000,6 +18619,34 @@ paths:
       summary: "Vitrine du site : chiffres clés, lignes, offres, fidélité"
       tags:
         - Public — Agences et villes
+  /v1/public/trips/{token}:
+    get:
+      description: "Le jeton vient de `share_url` (voyageur) ou `track_url` (personnel). Ne renvoie que l'avancement du car : aucun nom de voyageur ou d'employé, aucune remarque, aucune position. Le lien expire 24 h après l'arrivée prévue (410)."
+      operationId: get-public-trip
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema:
+            maxLength: 32
+            minLength: 32
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicTrip"
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Error
+      summary: Suivi d'un car par lien partagé (sans compte)
+      tags:
+        - Public — Recherche de départs
   /v1/tickets:
     get:
       description: Réservé aux **clients** connectés.

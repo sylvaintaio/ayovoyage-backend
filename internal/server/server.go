@@ -47,7 +47,7 @@ type Registrar interface {
 }
 
 // New construit le handler HTTP complet.
-func New(cfg config.Config, issuer *auth.TokenIssuer, healthCheck func() error, modules ...Registrar) (http.Handler, huma.API) {
+func New(cfg config.Config, issuer *auth.TokenIssuer, perms apix.PermissionLoader, healthCheck func() error, modules ...Registrar) (http.Handler, huma.API) {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	if cfg.TrustProxy {
@@ -111,7 +111,7 @@ func New(cfg config.Config, issuer *auth.TokenIssuer, healthCheck func() error, 
 		hc.DocsPath = ""
 	}
 	api := humachi.New(r, hc)
-	api.UseMiddleware(apix.AuthMiddleware(api, issuer))
+	api.UseMiddleware(apix.AuthMiddleware(api, issuer, perms))
 
 	for _, m := range modules {
 		m.Register(api)

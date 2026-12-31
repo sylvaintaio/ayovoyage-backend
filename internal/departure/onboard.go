@@ -184,12 +184,43 @@ type OnboardSummary struct {
 	Cash       int64          `json:"cash" doc:"Espèces encaissées à bord (à remettre)"`
 	SalesCount int32          `json:"sales_count"`
 	Issues     []OnboardIssue `json:"issues"`
-	Handover   *CashHandover  `json:"handover,omitempty"`
+	Handover   *CashHandover  `json:"handover,omitempty" doc:"Dernière remise ; absente s'il reste de l'argent à remettre"`
+	Handovers  []CashHandover `json:"handovers" doc:"Toutes les remises (un complément est possible si des ventes arrivent après la première)"`
+	IssuesCash int64          `json:"issues_cash" doc:"Espèces de ventes en anomalie non régularisées (comprises dans le reste à remettre)"`
+	Remaining  int64          `json:"remaining_cash" doc:"Reste à remettre à l'agence"`
+}
+
+// cashDue : espèces attendues pour un départ. remaining = ventes + anomalies non régularisées - remises déjà faites.
+type cashDue struct {
+	sales, issues, remaining int64
+	salesCount               int32
+	handovers                []store.ListOnboardCashHandoversRow
+}
+
+func loadCashDue(ctx context.Context, q *store.Queries, departureID uuid.UUID) (cashDue, error) {
+	var out cashDue
+	total, err := q.OnboardCashTotal(ctx, departureID)
+	if err != nil {
+		return out, err
+	}
+	if out.issues, err = q.OnboardIssuesCash(ctx, departureID); err != nil {
+		return out, err
+	}
+	if out.handovers, err = q.ListOnboardCashHandovers(ctx, departureID); err != nil {
+		return out, err
+	}
+	out.sales, out.salesCount = total.Cash, total.SalesCount
+	out.remaining = out.sales + out.issues
+	for _, h := range out.handovers {
+		out.remaining -= h.ExpectedCash
+	}
+	out.remaining = max(0, out.remaining)
+	return out, nil
 }
 
 // LoadOnboard : ventes à bord et caisse d'un départ.
 func LoadOnboard(ctx context.Context, q *store.Queries, d store.Departure) (OnboardSummary, error) {
-	out := OnboardSummary{Sales: []OnboardSale{}, Issues: []OnboardIssue{}}
+	out := OnboardSummary{Sales: []OnboardSale{}, Issues: []OnboardIssue{}, Handovers: []CashHandover{}}
 	var err error
 	if out.QuotaSeats, err = LoadOnboardSeats(ctx, q, d.CompanyID, d.ID); err != nil {
 		return out, err
@@ -204,11 +235,11 @@ func LoadOnboard(ctx context.Context, q *store.Queries, d store.Departure) (Onbo
 			SeatLabels: s.SeatLabels, Amount: s.TotalAmount, Cash: s.Cash, Status: s.Status, SoldOffline: s.SoldOffline,
 			SellerName: s.SellerName, SoldAt: s.CreatedAt})
 	}
-	total, err := q.OnboardCashTotal(ctx, d.ID)
+	due, err := loadCashDue(ctx, q, d.ID)
 	if err != nil {
 		return out, err
 	}
-	out.Cash, out.SalesCount = total.Cash, total.SalesCount
+	out.Cash, out.SalesCount, out.IssuesCash, out.Remaining = due.sales, due.salesCount, due.issues, due.remaining
 	issues, err := q.ListOnboardSaleIssues(ctx, d.ID)
 	if err != nil {
 		return out, err
@@ -217,13 +248,13 @@ func LoadOnboard(ctx context.Context, q *store.Queries, d store.Departure) (Onbo
 		out.Issues = append(out.Issues, OnboardIssue{ID: i.ID, Reason: i.Reason, Amount: i.Amount, StaffName: i.StaffName,
 			SoldAt: i.SoldAt, ResolvedAt: i.ResolvedAt, Resolution: i.Resolution})
 	}
-	h, err := q.GetOnboardCashHandover(ctx, d.ID)
-	if err == nil {
-		out.Handover = &CashHandover{AgencyID: h.AgencyID, AgencyName: h.AgencyName, ExpectedCash: h.ExpectedCash,
+	for _, h := range due.handovers {
+		out.Handovers = append(out.Handovers, CashHandover{AgencyID: h.AgencyID, AgencyName: h.AgencyName, ExpectedCash: h.ExpectedCash,
 			CountedCash: h.CountedCash, Difference: *h.Difference, SalesCount: h.SalesCount, Note: h.Note,
-			ReceivedByName: h.ReceivedByName, ReceivedAt: h.ReceivedAt}
-	} else if !database.IsNotFound(err) {
-		return out, err
+			ReceivedByName: h.ReceivedByName, ReceivedAt: h.ReceivedAt})
+	}
+	if n := len(out.Handovers); n > 0 && out.Remaining == 0 {
+		out.Handover = &out.Handovers[n-1]
 	}
 	return out, nil
 }
@@ -232,7 +263,7 @@ func (h *Handler) registerOnboard(api huma.API) {
 	planners := []string{auth.RoleCompanyAdmin, auth.RoleAgencyManager}
 	cashiers := []string{auth.RoleCompanyAdmin, auth.RoleAgencyManager, auth.RoleCashier}
 
-	// Départ du personnel, limité à son agence pour un chef d'agence ou un caissier.
+	// Départ de la compagnie.
 	load := func(ctx context.Context, q *store.Queries, p auth.Principal, id uuid.UUID) (store.Departure, error) {
 		d, err := q.GetDeparture(ctx, id)
 		if database.IsNotFound(err) || (err == nil && d.CompanyID != p.CompanyID) {
@@ -277,6 +308,9 @@ func (h *Handler) registerOnboard(api huma.API) {
 				if err != nil {
 					return err
 				}
+				if err := requireScope(ctx, q, p, d.ID); err != nil {
+					return err
+				}
 				if d.Status == "cancelled" || d.Status == "arrived" {
 					return huma.Error409Conflict("Départ terminé")
 				}
@@ -301,7 +335,8 @@ func (h *Handler) registerOnboard(api huma.API) {
 	huma.Register(api, apix.WithDescription(apix.Op("hand-over-onboard-cash", http.MethodPost, "/v1/admin/departures/{id}/onboard/handover", tagAdmin,
 		"Recevoir la caisse du contrôleur", apix.Staff, cashiers...),
 		"L'agent qui reçoit l'argent saisit le montant compté ; un écart doit être expliqué. La remise entre dans la caisse "+
-			"du jour de l'agence. Une seule remise par départ."),
+			"du jour de l'agence. Une remise complémentaire est possible si des ventes faites "+
+			"sans réseau arrivent après la première."),
 		func(ctx context.Context, in *struct {
 			ID   uuid.UUID `path:"id"`
 			Body struct {
@@ -318,7 +353,7 @@ func (h *Handler) registerOnboard(api huma.API) {
 			if agencyID == nil {
 				return nil, huma.Error422UnprocessableEntity("Agence qui reçoit la caisse requise (agency_id)")
 			}
-			if p.Role != auth.RoleCompanyAdmin && (p.AgencyID == nil || *p.AgencyID != *agencyID) {
+			if !p.CanUseAgency(*agencyID) {
 				return nil, huma.Error403Forbidden("Vous ne pouvez recevoir une caisse que pour votre agence")
 			}
 			out := &struct{ Body OnboardSummary }{}
@@ -333,23 +368,31 @@ func (h *Handler) registerOnboard(api huma.API) {
 					}
 					return err
 				}
-				total, err := q.OnboardCashTotal(ctx, d.ID)
+				// Départ verrouillé : deux remises simultanées ne comptent pas deux fois le même argent.
+				if _, err := q.LockDeparture(ctx, d.ID); err != nil {
+					return err
+				}
+				due, err := loadCashDue(ctx, q, d.ID)
 				if err != nil {
 					return err
 				}
-				if in.Body.CountedCash != total.Cash && len(in.Body.Note) < 5 {
+				if len(due.handovers) > 0 && due.remaining == 0 {
+					return huma.Error409Conflict("La caisse de ce départ a déjà été remise")
+				}
+				var counted int32
+				for _, h := range due.handovers {
+					counted += h.SalesCount
+				}
+				if in.Body.CountedCash != due.remaining && len(in.Body.Note) < 5 {
 					return huma.Error422UnprocessableEntity("Écart de caisse : expliquez-le dans la remarque")
 				}
 				if _, err := q.InsertOnboardCashHandover(ctx, store.InsertOnboardCashHandoverParams{CompanyID: p.CompanyID,
-					DepartureID: d.ID, ControllerID: d.AgentID, AgencyID: *agencyID, ExpectedCash: total.Cash,
-					CountedCash: in.Body.CountedCash, SalesCount: total.SalesCount, Note: in.Body.Note, ReceivedBy: p.ID}); err != nil {
-					if database.UniqueViolation(err) != "" {
-						return huma.Error409Conflict("La caisse de ce départ a déjà été remise")
-					}
+					DepartureID: d.ID, ControllerID: d.AgentID, AgencyID: *agencyID, ExpectedCash: due.remaining,
+					CountedCash: in.Body.CountedCash, SalesCount: max(0, due.salesCount-counted), Note: in.Body.Note, ReceivedBy: p.ID}); err != nil {
 					return err
 				}
 				if err := apix.Audit(ctx, q, &p.CompanyID, "departure.onboard_cash_handover", "departure", d.ID.String(), nil,
-					map[string]any{"agency_id": agencyID, "expected": total.Cash, "counted": in.Body.CountedCash}); err != nil {
+					map[string]any{"agency_id": agencyID, "expected": due.remaining, "counted": in.Body.CountedCash}); err != nil {
 					return err
 				}
 				out.Body, err = LoadOnboard(ctx, q, d)
@@ -372,6 +415,9 @@ func (h *Handler) registerOnboard(api huma.API) {
 			err := h.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
 				d, err := load(ctx, q, p, in.ID)
 				if err != nil {
+					return err
+				}
+				if err := requireScope(ctx, q, p, d.ID); err != nil {
 					return err
 				}
 				if _, err := q.ResolveOnboardSaleIssue(ctx, store.ResolveOnboardSaleIssueParams{ID: in.IssueID, DepartureID: d.ID,

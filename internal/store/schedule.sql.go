@@ -272,7 +272,7 @@ func (q *Queries) ListScheduleServiceDates(ctx context.Context, arg ListSchedule
 }
 
 const listSchedules = `-- name: ListSchedules :many
-SELECT s.id, s.company_id, s.route_id, s.bus_id, s.departure_time, s.weekdays, s.base_price, s.driver_id, s.agent_id, s.crew, s.notes, s.starts_on, s.ends_on, s.active, s.issues, s.generated_until, s.created_by, s.created_at, s.updated_at, r.name AS route_name, b.plate_number,
+SELECT s.id, s.company_id, s.route_id, s.bus_id, s.departure_time, s.weekdays, s.base_price, s.driver_id, s.agent_id, s.crew, s.notes, s.starts_on, s.ends_on, s.active, s.issues, s.generated_until, s.created_by, s.created_at, s.updated_at, r.name AS route_name, r.origin_agency_id, b.plate_number,
        (SELECT count(*) FROM departures d
         WHERE d.schedule_id = s.id AND d.departure_at > now() AND d.status <> 'cancelled')::int AS upcoming_count,
        -- Aucun départ à venir : 1970-01-01 (epoch).
@@ -306,6 +306,7 @@ type ListSchedulesRow struct {
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	RouteName       string
+	OriginAgencyID  uuid.UUID
 	PlateNumber     string
 	UpcomingCount   int32
 	NextDepartureAt time.Time
@@ -342,6 +343,7 @@ func (q *Queries) ListSchedules(ctx context.Context, companyID uuid.UUID) ([]Lis
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.RouteName,
+			&i.OriginAgencyID,
 			&i.PlateNumber,
 			&i.UpcomingCount,
 			&i.NextDepartureAt,

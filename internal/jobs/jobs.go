@@ -33,6 +33,14 @@ type DepartureProgressArgs struct {
 
 func (DepartureProgressArgs) Kind() string { return "notify_departure_progress" }
 
+// UnplannedStopArgs : arrêt imprévu déclaré par le contrôleur ; les voyageurs du trajet sont prévenus.
+type UnplannedStopArgs struct {
+	DepartureID uuid.UUID `json:"departure_id"`
+	VisitID     uuid.UUID `json:"visit_id"`
+}
+
+func (UnplannedStopArgs) Kind() string { return "notify_unplanned_stop" }
+
 // CrewAssignedArgs : membres d'équipage nouvellement affectés à un départ.
 type CrewAssignedArgs struct {
 	DepartureID uuid.UUID   `json:"departure_id"`
@@ -104,6 +112,11 @@ func (SendInvoiceEmailsArgs) Kind() string { return "send_invoice_emails" }
 type GenerateSchedulesArgs struct{}
 
 func (GenerateSchedulesArgs) Kind() string { return "generate_departure_schedules" }
+
+// ReconcilePaymentsArgs : rattrapage des paiements en ligne sans notification (tâche chaque minute).
+type ReconcilePaymentsArgs struct{}
+
+func (ReconcilePaymentsArgs) Kind() string { return "reconcile_payments" }
 
 type ExpireBookingsArgs struct{}
 

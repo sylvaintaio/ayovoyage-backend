@@ -199,6 +199,91 @@ func (w *DepartureProgressWorker) Work(ctx context.Context, job *river.Job[jobs.
 				Data:     map[string]string{"booking_id": t.BookingID.String(), "departure_id": d.ID.String()},
 				DedupKey: fmt.Sprintf("progress:%s:%d", d.ID, a.Seq)})
 		}
+		return n.notifyNextAlighting(ctx, q, d, stops, a, delay)
+	})
+}
+
+// staleTripNews : une déclaration faite sans réseau et reçue plus tard n'est plus une nouvelle.
+const staleTripNews = 30 * time.Minute
+
+// notifyNextAlighting : les voyageurs à bord qui descendent au prochain arrêt sont prévenus
+// (sauf ceux qui viennent de monter).
+func (n *Notifier) notifyNextAlighting(ctx context.Context, q *store.Queries, d store.GetDepartureDetailRow, stops []segment.Stop,
+	a jobs.DepartureProgressArgs, delay time.Duration) error {
+	next := a.Seq + 1
+	if next >= len(stops) || time.Since(a.DepartedAt) > staleTripNews {
+		return nil
+	}
+	list, err := q.ListTravellersOnTrip(ctx, store.ListTravellersOnTripParams{DepartureID: d.ID, AfterSeq: int32(a.Seq)})
+	if err != nil {
+		return err
+	}
+	for _, t := range list {
+		if !t.Aboard || int(t.AlightingSeq) != next || int(t.BoardingSeq) == a.Seq {
+			continue
+		}
+		companyID := d.CompanyID
+		n.inboxQuiet(ctx, q, Note{CustomerID: t.CustomerID, CompanyID: &companyID, Kind: "arrival_soon",
+			Title: "Vous descendez au prochain arrêt",
+			Body: fmt.Sprintf("Le car a quitté %s. Arrivée prévue à %s vers %s.", stops[a.Seq].Name, stops[next].Name,
+				clock(stops[next].ScheduledAt.Add(delay))),
+			Link:     "/reservations/" + t.BookingID.String(),
+			Data:     map[string]string{"booking_id": t.BookingID.String(), "departure_id": d.ID.String()},
+			DedupKey: fmt.Sprintf("alighting:%s:%s", d.ID, t.BookingID)})
+	}
+	return nil
+}
+
+// UnplannedStopWorker : arrêt imprévu (contrôle, panne…). Préviens les voyageurs à bord et ceux qui attendent plus loin.
+type UnplannedStopWorker struct {
+	river.WorkerDefaults[jobs.UnplannedStopArgs]
+	N *Notifier
+}
+
+var stopReasons = map[string]string{"police": "contrôle de police", "breakdown": "panne", "puncture": "crevaison",
+	"pause": "pause non prévue", "traffic": "embouteillage"}
+
+func (w *UnplannedStopWorker) Work(ctx context.Context, job *river.Job[jobs.UnplannedStopArgs]) error {
+	n := w.N
+	return n.DB.Tx(ctx, database.System(), func(_ pgx.Tx, q *store.Queries) error {
+		visits, err := q.ListStopVisits(ctx, job.Args.DepartureID)
+		if err != nil {
+			return err
+		}
+		var stop *store.DepartureStopVisit
+		reached := int32(-1)
+		for i, v := range visits {
+			if v.ID == job.Args.VisitID {
+				stop = &visits[i]
+			}
+			if v.Seq != nil {
+				reached = max(reached, *v.Seq)
+			}
+		}
+		// Déjà reparti, ou déclaration arrivée trop tard : rien à annoncer.
+		if stop == nil || stop.DepartedAt != nil || time.Since(stop.ArrivedAt) > staleTripNews {
+			return nil
+		}
+		d, err := q.GetDepartureDetail(ctx, job.Args.DepartureID)
+		if err != nil {
+			return err
+		}
+		body := fmt.Sprintf("Votre car %s est arrêté depuis %s", d.RouteName, clock(stop.ArrivedAt))
+		if reason := stopReasons[stop.Reason]; reason != "" {
+			body += " : " + reason
+		}
+		body += ". Suivez la reprise du voyage dans votre réservation."
+		list, err := q.ListTravellersOnTrip(ctx, store.ListTravellersOnTripParams{DepartureID: d.ID, AfterSeq: reached})
+		if err != nil {
+			return err
+		}
+		for _, t := range list {
+			companyID := d.CompanyID
+			n.inboxQuiet(ctx, q, Note{CustomerID: t.CustomerID, CompanyID: &companyID, Kind: "unplanned_stop",
+				Title: "Arrêt imprévu", Body: body, Link: "/reservations/" + t.BookingID.String(),
+				Data:     map[string]string{"booking_id": t.BookingID.String(), "departure_id": d.ID.String()},
+				DedupKey: fmt.Sprintf("unplanned:%s", stop.ID)})
+		}
 		return nil
 	})
 }

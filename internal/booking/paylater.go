@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -224,17 +225,36 @@ func (s *Service) Collect(ctx context.Context, p auth.Principal, bookingID uuid.
 	if agencyID == nil {
 		return BookingDetail{}, huma.Error422UnprocessableEntity("Agence d'encaissement requise (agency_id)")
 	}
-	if p.Role != auth.RoleCompanyAdmin && (p.AgencyID == nil || *p.AgencyID != *agencyID) {
+	if !p.CanUseAgency(*agencyID) {
 		return BookingDetail{}, huma.Error403Forbidden("Vous ne pouvez encaisser que pour votre agence")
 	}
 	if in.Method == "mobile_money" && len(in.Reference) < 4 {
 		return BookingDetail{}, huma.Error422UnprocessableEntity("Saisissez la référence de la transaction Mobile Money")
+	}
+	// Paiement en ligne peut-être déjà réussi : le vérifier évite d'encaisser deux fois.
+	if s.SyncPayments != nil {
+		var mine bool
+		if err := s.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
+			b, err := q.GetBooking(ctx, bookingID)
+			mine = err == nil && b.CompanyID == p.CompanyID && b.Status == "pending"
+			return nil
+		}); err != nil {
+			return BookingDetail{}, err
+		}
+		if mine {
+			if err := s.SyncPayments(ctx, bookingID); err != nil {
+				slog.Warn("vérification des paiements avant encaissement", "booking", bookingID, "err", err)
+			}
+		}
 	}
 	var out BookingDetail
 	err := s.DB.Tx(ctx, p.Tenant(), func(tx pgx.Tx, q *store.Queries) error {
 		b, err := q.GetBookingForUpdate(ctx, bookingID)
 		if err != nil || b.CompanyID != p.CompanyID {
 			return apix.NotFound("Réservation")
+		}
+		if b.Status == "confirmed" {
+			return huma.Error409Conflict("Cette réservation est déjà payée : n'encaissez pas")
 		}
 		if b.Status != "pending" {
 			return huma.Error409Conflict("Cette réservation n'est pas en attente de paiement")
@@ -265,10 +285,10 @@ func (s *Service) Collect(ctx context.Context, p auth.Principal, bookingID uuid.
 		if err != nil {
 			return err
 		}
-		if _, err := q.MarkPaymentSucceeded(ctx, pay.ID); err != nil {
+		if pay, err = q.MarkPaymentSucceeded(ctx, pay.ID); err != nil {
 			return err
 		}
-		res, err := s.ConfirmPaid(ctx, tx, q, b.ID)
+		res, err := s.ConfirmPaid(ctx, tx, q, b.ID, &pay)
 		if err != nil {
 			return err
 		}

@@ -38,6 +38,10 @@ import (
 const maxPassengers = 10
 
 type Service struct {
+	// SyncPayments vérifie auprès du fournisseur les paiements en ligne en cours d'une réservation
+	// (avant d'encaisser au guichet). Branché par le module paiement ; nil : aucune vérification.
+	SyncPayments func(ctx context.Context, bookingID uuid.UUID) error
+
 	DB      *database.DB
 	Cfg     config.Config
 	Tickets *ticket.Service
@@ -381,7 +385,7 @@ func (s *Service) CreateForCustomer(ctx context.Context, p auth.Principal, chann
 			return err
 		}
 		if b.TotalAmount == 0 { // entièrement payé en points
-			if _, err := s.ConfirmPaid(ctx, tx, q, b.ID); err != nil {
+			if _, err := s.ConfirmPaid(ctx, tx, q, b.ID, nil); err != nil {
 				return err
 			}
 		}
@@ -415,7 +419,7 @@ func (s *Service) CreateAtCounter(ctx context.Context, p auth.Principal, agencyI
 	if agencyID == nil {
 		return BookingDetail{}, huma.Error422UnprocessableEntity("Agence de vente requise (agency_id)")
 	}
-	if p.Role != auth.RoleCompanyAdmin && (p.AgencyID == nil || *p.AgencyID != *agencyID) {
+	if !p.CanUseAgency(*agencyID) {
 		return BookingDetail{}, huma.Error403Forbidden("Vous ne pouvez vendre que pour votre agence")
 	}
 	mode := pay.Mode
@@ -467,6 +471,7 @@ func (s *Service) CreateAtCounter(ctx context.Context, p auth.Principal, agencyI
 // collectNow : encaissement immédiat au guichet (espèces, ou Mobile Money reçu sur le numéro de l'agence).
 func (s *Service) collectNow(ctx context.Context, tx pgx.Tx, q *store.Queries, b store.Booking, agencyID *uuid.UUID, staffID uuid.UUID,
 	method, reference string) error {
+	var paid *store.Payment
 	if b.TotalAmount > 0 {
 		var ref *string
 		if method == "mobile_money" {
@@ -483,11 +488,15 @@ func (s *Service) collectNow(ctx context.Context, tx pgx.Tx, q *store.Queries, b
 		if err != nil {
 			return err
 		}
-		if _, err := q.MarkPaymentSucceeded(ctx, pay.ID); err != nil {
+		if pay, err = q.MarkPaymentSucceeded(ctx, pay.ID); err != nil {
 			return err
 		}
+		paid = &pay
 	}
-	_, err := s.ConfirmPaid(ctx, tx, q, b.ID)
+	res, err := s.ConfirmPaid(ctx, tx, q, b.ID, paid)
+	if err == nil && !res.Confirmed {
+		return huma.Error409Conflict("Les places ne sont plus disponibles : la vente n'a pas pu être confirmée")
+	}
 	return err
 }
 
@@ -524,24 +533,37 @@ func (s *Service) holdForLater(ctx context.Context, tx pgx.Tx, q *store.Queries,
 type ConfirmResult struct {
 	Confirmed     bool
 	RefundCreated bool
+	// Duplicate : la réservation était déjà réglée ; ce paiement en trop sera remboursé.
+	Duplicate bool
 }
 
 // ConfirmPaid confirme une réservation payée : sièges vendus, billets émis,
 // notification planifiée. Idempotent. Si les sièges ont été repris entre-temps
 // (paiement tardif), un remboursement est créé automatiquement.
-func (s *Service) ConfirmPaid(ctx context.Context, tx pgx.Tx, q *store.Queries, bookingID uuid.UUID) (ConfirmResult, error) {
+// pay : paiement qui vient de réussir ; nil si rien n'était à payer.
+func (s *Service) ConfirmPaid(ctx context.Context, tx pgx.Tx, q *store.Queries, bookingID uuid.UUID, pay *store.Payment) (ConfirmResult, error) {
 	b, err := q.GetBookingForUpdate(ctx, bookingID)
 	if err != nil {
 		return ConfirmResult{}, err
 	}
 	switch b.Status {
-	case "confirmed":
-		return ConfirmResult{Confirmed: true}, nil
+	case "confirmed", "changed":
+		if pay == nil {
+			return ConfirmResult{Confirmed: true}, nil
+		}
+		return s.refundDuplicate(ctx, q, b, *pay)
 	case "cancelled", "refunded":
-		return s.refundLatePayment(ctx, q, b, "Paiement reçu pour une réservation annulée")
+		return s.refundLatePayment(ctx, q, b, pay, "Paiement reçu pour une réservation annulée")
 	case "expired":
 		if b.LoyaltyPointsUsed > 0 { // les points ont déjà été restitués
-			return s.refundLatePayment(ctx, q, b, "Paiement reçu après expiration de la réservation")
+			return s.refundLatePayment(ctx, q, b, pay, "Paiement reçu après expiration de la réservation")
+		}
+		gone, err := departureGone(ctx, q, b)
+		if err != nil {
+			return ConfirmResult{}, err
+		}
+		if gone != "" {
+			return s.refundLatePayment(ctx, q, b, pay, gone)
 		}
 	}
 
@@ -552,7 +574,7 @@ func (s *Service) ConfirmPaid(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 	seats, err := q.WithTx(sp).SellBookingSeats(ctx, b.ID)
 	if database.UniqueViolation(err) != "" {
 		_ = sp.Rollback(ctx)
-		return s.refundLatePayment(ctx, q, b, "Paiement reçu après expiration : siège repris par un autre voyageur")
+		return s.refundLatePayment(ctx, q, b, pay, "Paiement reçu après expiration : siège repris par un autre voyageur")
 	}
 	if err != nil {
 		_ = sp.Rollback(ctx)
@@ -569,7 +591,7 @@ func (s *Service) ConfirmPaid(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 			if err := q.ReleaseBookingSeats(ctx, store.ReleaseBookingSeatsParams{BookingID: b.ID, Status: "expired"}); err != nil {
 				return ConfirmResult{}, err
 			}
-			res, err := s.refundLatePayment(ctx, q, b, "Paiement reçu alors que la réservation d'origine n'était plus modifiable")
+			res, err := s.refundLatePayment(ctx, q, b, pay, "Paiement reçu alors que la réservation d'origine n'était plus modifiable")
 			if err == nil && !res.RefundCreated {
 				err = huma.Error409Conflict("La réservation d'origine n'est plus modifiable")
 			}
@@ -612,13 +634,50 @@ func (s *Service) ConfirmPaid(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 		map[string]any{"reference": b.Reference, "amount": b.TotalAmount})
 }
 
-func (s *Service) refundLatePayment(ctx context.Context, q *store.Queries, b store.Booking, reason string) (ConfirmResult, error) {
-	pay, err := q.GetSucceededPaymentForBooking(ctx, &b.ID)
-	if database.IsNotFound(err) {
-		return ConfirmResult{}, nil
+// departureGone : motif si une réservation expirée ne peut plus être honorée (car annulé, arrivé, ou déjà
+// passé à l'arrêt de montée). Vente à bord : le voyageur est dans le car, seul un départ annulé compte.
+func departureGone(ctx context.Context, q *store.Queries, b store.Booking) (string, error) {
+	d, err := q.GetDeparture(ctx, b.DepartureID)
+	if err != nil {
+		return "", err
+	}
+	if d.Status == "cancelled" {
+		return "Paiement reçu après l'annulation du départ", nil
+	}
+	if b.Channel == "onboard" {
+		return "", nil
+	}
+	boardingAt, err := q.BookingBoardingAt(ctx, b.ID)
+	if err != nil {
+		return "", err
+	}
+	if d.Status == "arrived" || time.Now().After(boardingAt) {
+		return "Paiement reçu après le passage du car", nil
+	}
+	return "", nil
+}
+
+// refundDuplicate : la réservation est déjà réglée. L'argent en trop est remboursé, billets et réservation
+// restent valables. Un même paiement n'est remboursé qu'une fois.
+func (s *Service) refundDuplicate(ctx context.Context, q *store.Queries, b store.Booking, pay store.Payment) (ConfirmResult, error) {
+	reason := "Paiement en double : réservation déjà réglée"
+	res := ConfirmResult{Confirmed: true, Duplicate: true}
+	_, err := q.InsertDuplicateRefund(ctx, store.InsertDuplicateRefundParams{CompanyID: b.CompanyID, BookingID: b.ID,
+		PaymentID: &pay.ID, Amount: pay.Amount, Reason: reason})
+	if database.IsNotFound(err) { // remboursement déjà demandé
+		return res, nil
 	}
 	if err != nil {
 		return ConfirmResult{}, err
+	}
+	res.RefundCreated = true
+	return res, apix.Audit(ctx, q, &b.CompanyID, "refund.duplicate_payment", "booking", b.ID.String(), nil,
+		map[string]any{"reason": reason, "amount": pay.Amount, "payment_id": pay.ID})
+}
+
+func (s *Service) refundLatePayment(ctx context.Context, q *store.Queries, b store.Booking, pay *store.Payment, reason string) (ConfirmResult, error) {
+	if pay == nil {
+		return ConfirmResult{}, nil
 	}
 	if b.Status == "pending" {
 		if _, err := q.SetBookingStatus(ctx, store.SetBookingStatusParams{ID: b.ID, Status: "expired", CancelReason: reason}); err != nil {
@@ -818,4 +877,19 @@ func releaseOffers(ctx context.Context, q *store.Queries, bookingID uuid.UUID) e
 func departureOf(d store.LockDepartureForBookingRow) store.Departure {
 	return store.Departure{ID: d.ID, CompanyID: d.CompanyID, RouteID: d.RouteID, BasePrice: d.BasePrice, Status: d.Status,
 		DepartureAt: d.DepartureAt}
+}
+
+// RequireAgencyScope : sans le droit « Agir sur toutes les agences », on n'agit que sur les réservations de son
+// agence (le car en part, le voyageur y monte, ou elle l'a vendue).
+func RequireAgencyScope(ctx context.Context, q *store.Queries, p auth.Principal, bookingID uuid.UUID) error {
+	if p.Can(auth.PermAllAgencies) {
+		return nil
+	}
+	if p.AgencyID != nil {
+		ok, err := q.BookingInAgencyScope(ctx, store.BookingInAgencyScopeParams{BookingID: bookingID, AgencyID: *p.AgencyID})
+		if err != nil || ok {
+			return err
+		}
+	}
+	return huma.Error403Forbidden("Cette réservation relève d'une autre agence")
 }

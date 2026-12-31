@@ -31,6 +31,16 @@ UPDATE departures SET status = $3 WHERE id = $1 AND company_id = $2 RETURNING *;
 -- name: GetDeparture :one
 SELECT * FROM departures WHERE id = $1;
 
+-- name: GetDepartureByTrackToken :one
+SELECT * FROM departures WHERE track_token = $1;
+
+-- name: LockDeparture :one
+SELECT * FROM departures WHERE id = $1 FOR UPDATE;
+
+-- name: GetDepartureOriginAgency :one
+-- Agence d'où part le car.
+SELECT r.origin_agency_id FROM departures d JOIN routes r ON r.id = d.route_id WHERE d.id = $1;
+
 -- name: BusHasOverlappingDeparture :one
 SELECT EXISTS (
     SELECT 1 FROM departures
@@ -44,7 +54,7 @@ SELECT EXISTS (
 -- peak_seats : charge maximale du car sur un tronçon (places réellement occupées au plus fort).
 -- Filtre agence : départs qui s'arrêtent à cette agence pour embarquer (pas seulement ceux qui en partent).
 -- Filtre personnel : contrôleur, chauffeur ou autre membre de l'équipage.
-SELECT d.*, r.name AS route_name, b.plate_number, l.seat_count,
+SELECT d.*, r.name AS route_name, r.origin_agency_id, b.plate_number, l.seat_count,
        (SELECT count(*) FROM booking_seats bs WHERE bs.departure_id = d.id AND bs.status = 'sold')::int AS sold_seats,
        (SELECT count(*) FROM tickets t WHERE t.departure_id = d.id AND t.status = 'used')::int AS boarded_seats,
        COALESCE((SELECT max(n) FROM (

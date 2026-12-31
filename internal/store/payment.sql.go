@@ -133,6 +133,40 @@ func (q *Queries) CashTotals(ctx context.Context, arg CashTotalsParams) (CashTot
 	return i, err
 }
 
+const claimPaymentsToCheck = `-- name: ClaimPaymentsToCheck :many
+UPDATE payments SET checked_at = now()
+WHERE id IN (
+    SELECT p.id FROM payments p
+    WHERE p.status = 'pending' AND p.provider_reference IS NOT NULL
+      AND p.created_at < now() - interval '1 minute' AND p.created_at > now() - interval '7 days'
+      AND (p.checked_at IS NULL OR p.checked_at < now() - greatest(interval '1 minute', (now() - p.created_at) / 10))
+    ORDER BY p.checked_at NULLS FIRST, p.created_at
+    LIMIT $1 FOR UPDATE SKIP LOCKED)
+RETURNING id
+`
+
+// Rattrapage : paiements en attente à revérifier auprès du fournisseur, chaque minute au début,
+// puis de moins en moins souvent (un dixième de leur âge), pendant 7 jours.
+func (q *Queries) ClaimPaymentsToCheck(ctx context.Context, lim int32) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, claimPaymentsToCheck, lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const dashboardCategoryUsage = `-- name: DashboardCategoryUsage :many
 SELECT sc.code, sc.name, count(bs.id)::int AS seats_sold, coalesce(sum(bs.total_price), 0)::bigint AS revenue
 FROM seat_categories sc
@@ -334,7 +368,7 @@ func (q *Queries) DashboardTotals(ctx context.Context, arg DashboardTotalsParams
 }
 
 const decideRefund = `-- name: DecideRefund :one
-UPDATE refunds SET status = $2, approved_by = $3, decided_at = now() WHERE id = $1 RETURNING id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by
+UPDATE refunds SET status = $2, approved_by = $3, decided_at = now() WHERE id = $1 RETURNING id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by, duplicate
 `
 
 type DecideRefundParams struct {
@@ -364,6 +398,7 @@ func (q *Queries) DecideRefund(ctx context.Context, arg DecideRefundParams) (Ref
 		&i.ProcessMethod,
 		&i.ProcessedAgencyID,
 		&i.ProcessedBy,
+		&i.Duplicate,
 	)
 	return i, err
 }
@@ -419,8 +454,40 @@ func (q *Queries) GetCashClosure(ctx context.Context, arg GetCashClosureParams) 
 	return i, err
 }
 
+const getPayment = `-- name: GetPayment :one
+SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at FROM payments WHERE id = $1
+`
+
+func (q *Queries) GetPayment(ctx context.Context, id uuid.UUID) (Payment, error) {
+	row := q.db.QueryRow(ctx, getPayment, id)
+	var i Payment
+	err := row.Scan(
+		&i.ID,
+		&i.CompanyID,
+		&i.BookingID,
+		&i.Provider,
+		&i.Method,
+		&i.Amount,
+		&i.Currency,
+		&i.Status,
+		&i.ProviderReference,
+		&i.CheckoutUrl,
+		&i.PayerPhone,
+		&i.IdempotencyKey,
+		&i.AgencyID,
+		&i.ReceivedByStaffID,
+		&i.FailureReason,
+		&i.SucceededAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ParcelID,
+		&i.CheckedAt,
+	)
+	return i, err
+}
+
 const getPaymentByIdempotencyKey = `-- name: GetPaymentByIdempotencyKey :one
-SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id FROM payments WHERE idempotency_key = $1
+SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at FROM payments WHERE idempotency_key = $1
 `
 
 func (q *Queries) GetPaymentByIdempotencyKey(ctx context.Context, idempotencyKey string) (Payment, error) {
@@ -446,12 +513,13 @@ func (q *Queries) GetPaymentByIdempotencyKey(ctx context.Context, idempotencyKey
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ParcelID,
+		&i.CheckedAt,
 	)
 	return i, err
 }
 
 const getPaymentByProviderRefForUpdate = `-- name: GetPaymentByProviderRefForUpdate :one
-SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id FROM payments WHERE provider = $1 AND provider_reference = $2 FOR UPDATE
+SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at FROM payments WHERE provider = $1 AND provider_reference = $2 FOR UPDATE
 `
 
 type GetPaymentByProviderRefForUpdateParams struct {
@@ -482,12 +550,13 @@ func (q *Queries) GetPaymentByProviderRefForUpdate(ctx context.Context, arg GetP
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ParcelID,
+		&i.CheckedAt,
 	)
 	return i, err
 }
 
 const getPaymentForUpdate = `-- name: GetPaymentForUpdate :one
-SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id FROM payments WHERE id = $1 FOR UPDATE
+SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at FROM payments WHERE id = $1 FOR UPDATE
 `
 
 func (q *Queries) GetPaymentForUpdate(ctx context.Context, id uuid.UUID) (Payment, error) {
@@ -513,12 +582,13 @@ func (q *Queries) GetPaymentForUpdate(ctx context.Context, id uuid.UUID) (Paymen
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ParcelID,
+		&i.CheckedAt,
 	)
 	return i, err
 }
 
 const getRefundForUpdate = `-- name: GetRefundForUpdate :one
-SELECT id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by FROM refunds WHERE id = $1 AND company_id = $2 FOR UPDATE
+SELECT id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by, duplicate FROM refunds WHERE id = $1 AND company_id = $2 FOR UPDATE
 `
 
 type GetRefundForUpdateParams struct {
@@ -547,14 +617,18 @@ func (q *Queries) GetRefundForUpdate(ctx context.Context, arg GetRefundForUpdate
 		&i.ProcessMethod,
 		&i.ProcessedAgencyID,
 		&i.ProcessedBy,
+		&i.Duplicate,
 	)
 	return i, err
 }
 
 const getSucceededPaymentForBooking = `-- name: GetSucceededPaymentForBooking :one
-SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id FROM payments WHERE booking_id = $1 AND status = 'succeeded' ORDER BY succeeded_at DESC LIMIT 1
+SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at FROM payments p WHERE p.booking_id = $1 AND p.status = 'succeeded'
+  AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.duplicate)
+ORDER BY p.succeeded_at DESC LIMIT 1
 `
 
+// Paiement qui a réglé la réservation (un paiement en trop, remboursé à part, n'est pas retenu).
 func (q *Queries) GetSucceededPaymentForBooking(ctx context.Context, bookingID *uuid.UUID) (Payment, error) {
 	row := q.db.QueryRow(ctx, getSucceededPaymentForBooking, bookingID)
 	var i Payment
@@ -578,6 +652,7 @@ func (q *Queries) GetSucceededPaymentForBooking(ctx context.Context, bookingID *
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ParcelID,
+		&i.CheckedAt,
 	)
 	return i, err
 }
@@ -633,12 +708,60 @@ func (q *Queries) InsertCashClosure(ctx context.Context, arg InsertCashClosurePa
 	return i, err
 }
 
+const insertDuplicateRefund = `-- name: InsertDuplicateRefund :one
+INSERT INTO refunds (company_id, booking_id, payment_id, amount, reason, requested_by_type, duplicate)
+VALUES ($1, $2, $3, $4, $5, 'system', true)
+ON CONFLICT (payment_id) WHERE duplicate DO NOTHING
+RETURNING id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by, duplicate
+`
+
+type InsertDuplicateRefundParams struct {
+	CompanyID uuid.UUID
+	BookingID uuid.UUID
+	PaymentID *uuid.UUID
+	Amount    int64
+	Reason    string
+}
+
+// Paiement en trop : au plus un remboursement par paiement.
+func (q *Queries) InsertDuplicateRefund(ctx context.Context, arg InsertDuplicateRefundParams) (Refund, error) {
+	row := q.db.QueryRow(ctx, insertDuplicateRefund,
+		arg.CompanyID,
+		arg.BookingID,
+		arg.PaymentID,
+		arg.Amount,
+		arg.Reason,
+	)
+	var i Refund
+	err := row.Scan(
+		&i.ID,
+		&i.CompanyID,
+		&i.BookingID,
+		&i.PaymentID,
+		&i.Amount,
+		&i.Reason,
+		&i.Status,
+		&i.RequestedByType,
+		&i.RequestedBy,
+		&i.ApprovedBy,
+		&i.DecidedAt,
+		&i.ProcessedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ProcessMethod,
+		&i.ProcessedAgencyID,
+		&i.ProcessedBy,
+		&i.Duplicate,
+	)
+	return i, err
+}
+
 const insertPayment = `-- name: InsertPayment :one
 INSERT INTO payments (company_id, booking_id, parcel_id, provider, method, amount, currency, payer_phone,
                       idempotency_key, agency_id, received_by_staff_id, provider_reference)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
         $9, $10, $11, $12)
-RETURNING id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id
+RETURNING id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at
 `
 
 type InsertPaymentParams struct {
@@ -692,6 +815,7 @@ func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) (P
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ParcelID,
+		&i.CheckedAt,
 	)
 	return i, err
 }
@@ -720,7 +844,7 @@ const insertRefund = `-- name: InsertRefund :one
 
 INSERT INTO refunds (company_id, booking_id, payment_id, amount, reason, requested_by_type, requested_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by
+RETURNING id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by, duplicate
 `
 
 type InsertRefundParams struct {
@@ -763,12 +887,13 @@ func (q *Queries) InsertRefund(ctx context.Context, arg InsertRefundParams) (Ref
 		&i.ProcessMethod,
 		&i.ProcessedAgencyID,
 		&i.ProcessedBy,
+		&i.Duplicate,
 	)
 	return i, err
 }
 
 const listBookingPayments = `-- name: ListBookingPayments :many
-SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id FROM payments WHERE booking_id = $1 ORDER BY created_at
+SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at FROM payments WHERE booking_id = $1 ORDER BY created_at
 `
 
 func (q *Queries) ListBookingPayments(ctx context.Context, bookingID *uuid.UUID) ([]Payment, error) {
@@ -800,6 +925,7 @@ func (q *Queries) ListBookingPayments(ctx context.Context, bookingID *uuid.UUID)
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ParcelID,
+			&i.CheckedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -888,19 +1014,73 @@ func (q *Queries) ListCashClosures(ctx context.Context, arg ListCashClosuresPara
 	return items, nil
 }
 
+const listPendingBookingPayments = `-- name: ListPendingBookingPayments :many
+SELECT id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at FROM payments
+WHERE booking_id = $1 AND status = 'pending' AND provider_reference IS NOT NULL
+ORDER BY created_at DESC LIMIT 5
+`
+
+// Paiements en ligne lancés et pas encore tranchés par le fournisseur.
+func (q *Queries) ListPendingBookingPayments(ctx context.Context, bookingID *uuid.UUID) ([]Payment, error) {
+	rows, err := q.db.Query(ctx, listPendingBookingPayments, bookingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Payment{}
+	for rows.Next() {
+		var i Payment
+		if err := rows.Scan(
+			&i.ID,
+			&i.CompanyID,
+			&i.BookingID,
+			&i.Provider,
+			&i.Method,
+			&i.Amount,
+			&i.Currency,
+			&i.Status,
+			&i.ProviderReference,
+			&i.CheckoutUrl,
+			&i.PayerPhone,
+			&i.IdempotencyKey,
+			&i.AgencyID,
+			&i.ReceivedByStaffID,
+			&i.FailureReason,
+			&i.SucceededAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ParcelID,
+			&i.CheckedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRefunds = `-- name: ListRefunds :many
-SELECT rf.id, rf.company_id, rf.booking_id, rf.payment_id, rf.amount, rf.reason, rf.status, rf.requested_by_type, rf.requested_by, rf.approved_by, rf.decided_at, rf.processed_at, rf.created_at, rf.updated_at, rf.process_method, rf.processed_agency_id, rf.processed_by, b.reference AS booking_reference
+SELECT rf.id, rf.company_id, rf.booking_id, rf.payment_id, rf.amount, rf.reason, rf.status, rf.requested_by_type, rf.requested_by, rf.approved_by, rf.decided_at, rf.processed_at, rf.created_at, rf.updated_at, rf.process_method, rf.processed_agency_id, rf.processed_by, rf.duplicate, b.reference AS booking_reference
 FROM refunds rf
 JOIN bookings b ON b.id = rf.booking_id
 WHERE rf.company_id = $1
   AND ($2::text IS NULL OR rf.status = $2::text)
+  AND ($3::uuid IS NULL OR b.agency_id = $3::uuid
+       OR EXISTS (SELECT 1 FROM departures d JOIN routes r ON r.id = d.route_id
+                  WHERE d.id = b.departure_id AND r.origin_agency_id = $3::uuid)
+       OR EXISTS (SELECT 1 FROM departure_stops ds JOIN stop_points sp ON sp.id = ds.stop_point_id
+                  WHERE ds.departure_id = b.departure_id AND ds.seq = b.boarding_seq AND sp.agency_id = $3::uuid))
 ORDER BY rf.created_at DESC
-LIMIT $4 OFFSET $3
+LIMIT $5 OFFSET $4
 `
 
 type ListRefundsParams struct {
 	CompanyID uuid.UUID
 	Status    *string
+	AgencyID  *uuid.UUID
 	Off       int32
 	Lim       int32
 }
@@ -923,6 +1103,7 @@ type ListRefundsRow struct {
 	ProcessMethod     *string
 	ProcessedAgencyID *uuid.UUID
 	ProcessedBy       *uuid.UUID
+	Duplicate         bool
 	BookingReference  string
 }
 
@@ -930,6 +1111,7 @@ func (q *Queries) ListRefunds(ctx context.Context, arg ListRefundsParams) ([]Lis
 	rows, err := q.db.Query(ctx, listRefunds,
 		arg.CompanyID,
 		arg.Status,
+		arg.AgencyID,
 		arg.Off,
 		arg.Lim,
 	)
@@ -958,6 +1140,7 @@ func (q *Queries) ListRefunds(ctx context.Context, arg ListRefundsParams) ([]Lis
 			&i.ProcessMethod,
 			&i.ProcessedAgencyID,
 			&i.ProcessedBy,
+			&i.Duplicate,
 			&i.BookingReference,
 		); err != nil {
 			return nil, err
@@ -980,7 +1163,7 @@ func (q *Queries) MarkPaymentEventProcessed(ctx context.Context, id int64) error
 }
 
 const markPaymentFailed = `-- name: MarkPaymentFailed :one
-UPDATE payments SET status = $2, failure_reason = $3 WHERE id = $1 RETURNING id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id
+UPDATE payments SET status = $2, failure_reason = $3 WHERE id = $1 RETURNING id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at
 `
 
 type MarkPaymentFailedParams struct {
@@ -1012,12 +1195,13 @@ func (q *Queries) MarkPaymentFailed(ctx context.Context, arg MarkPaymentFailedPa
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ParcelID,
+		&i.CheckedAt,
 	)
 	return i, err
 }
 
 const markPaymentSucceeded = `-- name: MarkPaymentSucceeded :one
-UPDATE payments SET status = 'succeeded', succeeded_at = now() WHERE id = $1 RETURNING id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id
+UPDATE payments SET status = 'succeeded', succeeded_at = now() WHERE id = $1 RETURNING id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at
 `
 
 func (q *Queries) MarkPaymentSucceeded(ctx context.Context, id uuid.UUID) (Payment, error) {
@@ -1043,6 +1227,7 @@ func (q *Queries) MarkPaymentSucceeded(ctx context.Context, id uuid.UUID) (Payme
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ParcelID,
+		&i.CheckedAt,
 	)
 	return i, err
 }
@@ -1050,7 +1235,7 @@ func (q *Queries) MarkPaymentSucceeded(ctx context.Context, id uuid.UUID) (Payme
 const markRefundProcessed = `-- name: MarkRefundProcessed :one
 UPDATE refunds SET status = 'processed', processed_at = now(),
     process_method = $1, processed_agency_id = $2, processed_by = $3
-WHERE id = $4 RETURNING id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by
+WHERE id = $4 RETURNING id, company_id, booking_id, payment_id, amount, reason, status, requested_by_type, requested_by, approved_by, decided_at, processed_at, created_at, updated_at, process_method, processed_agency_id, processed_by, duplicate
 `
 
 type MarkRefundProcessedParams struct {
@@ -1086,12 +1271,13 @@ func (q *Queries) MarkRefundProcessed(ctx context.Context, arg MarkRefundProcess
 		&i.ProcessMethod,
 		&i.ProcessedAgencyID,
 		&i.ProcessedBy,
+		&i.Duplicate,
 	)
 	return i, err
 }
 
 const setPaymentCheckout = `-- name: SetPaymentCheckout :one
-UPDATE payments SET provider_reference = $2, checkout_url = $3 WHERE id = $1 RETURNING id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id
+UPDATE payments SET provider_reference = $2, checkout_url = $3 WHERE id = $1 RETURNING id, company_id, booking_id, provider, method, amount, currency, status, provider_reference, checkout_url, payer_phone, idempotency_key, agency_id, received_by_staff_id, failure_reason, succeeded_at, created_at, updated_at, parcel_id, checked_at
 `
 
 type SetPaymentCheckoutParams struct {
@@ -1123,6 +1309,7 @@ func (q *Queries) SetPaymentCheckout(ctx context.Context, arg SetPaymentCheckout
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ParcelID,
+		&i.CheckedAt,
 	)
 	return i, err
 }

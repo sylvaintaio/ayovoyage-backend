@@ -99,53 +99,6 @@ func (q *Queries) GetBookingByClientSale(ctx context.Context, arg GetBookingByCl
 	return i, err
 }
 
-const getOnboardCashHandover = `-- name: GetOnboardCashHandover :one
-SELECT h.id, h.company_id, h.departure_id, h.controller_id, h.agency_id, h.expected_cash, h.counted_cash, h.difference, h.sales_count, h.note, h.received_by, h.received_at, s.full_name AS received_by_name, a.name AS agency_name
-FROM onboard_cash_handovers h
-JOIN staff_users s ON s.id = h.received_by
-JOIN agencies a ON a.id = h.agency_id
-WHERE h.departure_id = $1
-`
-
-type GetOnboardCashHandoverRow struct {
-	ID             uuid.UUID
-	CompanyID      uuid.UUID
-	DepartureID    uuid.UUID
-	ControllerID   *uuid.UUID
-	AgencyID       uuid.UUID
-	ExpectedCash   int64
-	CountedCash    int64
-	Difference     *int64
-	SalesCount     int32
-	Note           string
-	ReceivedBy     uuid.UUID
-	ReceivedAt     time.Time
-	ReceivedByName string
-	AgencyName     string
-}
-
-func (q *Queries) GetOnboardCashHandover(ctx context.Context, departureID uuid.UUID) (GetOnboardCashHandoverRow, error) {
-	row := q.db.QueryRow(ctx, getOnboardCashHandover, departureID)
-	var i GetOnboardCashHandoverRow
-	err := row.Scan(
-		&i.ID,
-		&i.CompanyID,
-		&i.DepartureID,
-		&i.ControllerID,
-		&i.AgencyID,
-		&i.ExpectedCash,
-		&i.CountedCash,
-		&i.Difference,
-		&i.SalesCount,
-		&i.Note,
-		&i.ReceivedBy,
-		&i.ReceivedAt,
-		&i.ReceivedByName,
-		&i.AgencyName,
-	)
-	return i, err
-}
-
 const getOnboardSaleIssue = `-- name: GetOnboardSaleIssue :one
 SELECT id, company_id, departure_id, staff_id, client_sale_id, reason, amount, payload, sold_at, resolved_at, resolved_by, resolution, created_at FROM onboard_sale_issues WHERE staff_id = $1 AND client_sale_id = $2
 `
@@ -270,6 +223,68 @@ func (q *Queries) InsertOnboardSaleIssue(ctx context.Context, arg InsertOnboardS
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const listOnboardCashHandovers = `-- name: ListOnboardCashHandovers :many
+SELECT h.id, h.company_id, h.departure_id, h.controller_id, h.agency_id, h.expected_cash, h.counted_cash, h.difference, h.sales_count, h.note, h.received_by, h.received_at, s.full_name AS received_by_name, a.name AS agency_name
+FROM onboard_cash_handovers h
+JOIN staff_users s ON s.id = h.received_by
+JOIN agencies a ON a.id = h.agency_id
+WHERE h.departure_id = $1
+ORDER BY h.received_at
+`
+
+type ListOnboardCashHandoversRow struct {
+	ID             uuid.UUID
+	CompanyID      uuid.UUID
+	DepartureID    uuid.UUID
+	ControllerID   *uuid.UUID
+	AgencyID       uuid.UUID
+	ExpectedCash   int64
+	CountedCash    int64
+	Difference     *int64
+	SalesCount     int32
+	Note           string
+	ReceivedBy     uuid.UUID
+	ReceivedAt     time.Time
+	ReceivedByName string
+	AgencyName     string
+}
+
+// Remises de la caisse de bord (complément possible si des ventes arrivent après la première).
+func (q *Queries) ListOnboardCashHandovers(ctx context.Context, departureID uuid.UUID) ([]ListOnboardCashHandoversRow, error) {
+	rows, err := q.db.Query(ctx, listOnboardCashHandovers, departureID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOnboardCashHandoversRow{}
+	for rows.Next() {
+		var i ListOnboardCashHandoversRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CompanyID,
+			&i.DepartureID,
+			&i.ControllerID,
+			&i.AgencyID,
+			&i.ExpectedCash,
+			&i.CountedCash,
+			&i.Difference,
+			&i.SalesCount,
+			&i.Note,
+			&i.ReceivedBy,
+			&i.ReceivedAt,
+			&i.ReceivedByName,
+			&i.AgencyName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listOnboardSaleIssues = `-- name: ListOnboardSaleIssues :many
@@ -466,6 +481,19 @@ func (q *Queries) OnboardCashTotal(ctx context.Context, departureID uuid.UUID) (
 	var i OnboardCashTotalRow
 	err := row.Scan(&i.Cash, &i.SalesCount)
 	return i, err
+}
+
+const onboardIssuesCash = `-- name: OnboardIssuesCash :one
+SELECT COALESCE(sum(amount), 0)::bigint FROM onboard_sale_issues
+WHERE departure_id = $1 AND resolved_at IS NULL
+`
+
+// Espèces encaissées pour des ventes en anomalie, pas encore régularisées.
+func (q *Queries) OnboardIssuesCash(ctx context.Context, departureID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, onboardIssuesCash, departureID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const releaseOnboardSeat = `-- name: ReleaseOnboardSeat :exec
