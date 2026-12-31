@@ -4,7 +4,21 @@
 SELECT * FROM bookings WHERE created_by_staff_id = @staff_id AND client_sale_id = @client_sale_id;
 
 -- name: SetBookingClientSale :exec
-UPDATE bookings SET client_sale_id = @client_sale_id, sold_offline = @sold_offline WHERE id = @id;
+UPDATE bookings SET client_sale_id = @client_sale_id, sold_offline = @sold_offline, share_token = @share_token WHERE id = @id;
+
+-- name: GetBookingByShareToken :one
+SELECT * FROM bookings WHERE share_token = @share_token;
+
+-- name: OnboardIssueHasTicket :one
+-- Vente sans réseau impossible à placer : son lien de billet a déjà été donné au voyageur.
+SELECT EXISTS (SELECT 1 FROM onboard_sale_issues WHERE payload ->> 'ticket_token' = @ticket_token::text) AS found;
+
+-- name: ClaimBooking :execrows
+-- Rattache un achat fait à bord sans compte ; sans effet s'il appartient déjà à quelqu'un.
+UPDATE bookings SET customer_id = @customer_id WHERE id = @id AND customer_id IS NULL AND status = 'confirmed';
+
+-- name: ClaimBookingInvoices :exec
+UPDATE invoices SET customer_id = @customer_id WHERE booking_id = @booking_id AND customer_id IS NULL;
 
 -- name: ListOnboardSeats :many
 -- Places du quota du contrôleur, dans l'ordre du plan.
@@ -33,7 +47,7 @@ SELECT EXISTS (
 -- name: ListOnboardSales :many
 -- Ventes à bord d'un départ, avec l'encaissement en espèces.
 SELECT b.id, b.reference, b.contact_name, b.contact_phone, b.total_amount, b.status, b.boarding_seq, b.alighting_seq,
-       b.sold_offline, b.client_sale_id, b.created_at, b.created_by_staff_id,
+       b.sold_offline, b.client_sale_id, b.share_token, b.created_at, b.created_by_staff_id,
        COALESCE(s.full_name, '')::text AS seller_name,
        (SELECT count(*) FROM booking_seats bs WHERE bs.booking_id = b.id AND bs.status = 'sold')::int AS seats,
        COALESCE((SELECT string_agg(bs.seat_label, ', ' ORDER BY bs.seat_label) FROM booking_seats bs

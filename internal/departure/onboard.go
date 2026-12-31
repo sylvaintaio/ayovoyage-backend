@@ -178,6 +178,7 @@ type OnboardSale struct {
 	SoldOffline  bool      `json:"sold_offline"`
 	SellerName   string    `json:"seller_name"`
 	SoldAt       time.Time `json:"sold_at"`
+	TicketToken  *string   `json:"ticket_token,omitempty" doc:"Lien du billet : page /billet/{jeton} du site ; absent des ventes anciennes"`
 }
 
 // OnboardIssue : vente sans réseau qui n'a pas pu être placée (plus de siège libre sur le tronçon).
@@ -260,7 +261,7 @@ func LoadOnboard(ctx context.Context, q *store.Queries, d store.Departure) (Onbo
 		out.Sales = append(out.Sales, OnboardSale{BookingID: s.ID, Reference: s.Reference, ContactName: s.ContactName,
 			ContactPhone: s.ContactPhone, BoardingSeq: s.BoardingSeq, AlightingSeq: s.AlightingSeq, Seats: s.Seats,
 			SeatLabels: s.SeatLabels, Amount: s.TotalAmount, Cash: s.Cash, Status: s.Status, SoldOffline: s.SoldOffline,
-			SellerName: s.SellerName, SoldAt: s.CreatedAt})
+			SellerName: s.SellerName, SoldAt: s.CreatedAt, TicketToken: s.ShareToken})
 	}
 	due, err := loadCashDue(ctx, q, d.ID)
 	if err != nil {

@@ -403,6 +403,28 @@ func (q *Queries) GetCustomer(ctx context.Context, id uuid.UUID) (Customer, erro
 	return i, err
 }
 
+const getCustomerByEmail = `-- name: GetCustomerByEmail :one
+SELECT id, phone, full_name, email, birth_date, referral_code, status, created_at, updated_at, deleted_at FROM customers WHERE lower(email) = lower($1::text)
+`
+
+func (q *Queries) GetCustomerByEmail(ctx context.Context, email string) (Customer, error) {
+	row := q.db.QueryRow(ctx, getCustomerByEmail, email)
+	var i Customer
+	err := row.Scan(
+		&i.ID,
+		&i.Phone,
+		&i.FullName,
+		&i.Email,
+		&i.BirthDate,
+		&i.ReferralCode,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
 const getCustomerByPhone = `-- name: GetCustomerByPhone :one
 SELECT id, phone, full_name, email, birth_date, referral_code, status, created_at, updated_at, deleted_at FROM customers WHERE phone = $1
 `

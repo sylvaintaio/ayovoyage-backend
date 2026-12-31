@@ -136,6 +136,7 @@ type Booking struct {
 	AlightingSeq         int32
 	ClientSaleID         *string
 	SoldOffline          bool
+	ShareToken           *string
 }
 
 type BookingSeat struct {

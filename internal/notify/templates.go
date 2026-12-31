@@ -330,6 +330,7 @@ type BookingView struct {
 	Link            string
 	Changed         bool   // réservation issue d'une modification de billet
 	OldReference    string // réservation remplacée
+	Onboard         bool   // vendu à bord : le voyageur est déjà dans le car
 }
 
 // BookingEmail : confirmation de réservation, présentée comme un billet.
@@ -392,6 +393,13 @@ func BookingEmail(b Brand, to string, v BookingView) Email {
 		text = strings.Replace(text, "Votre réservation "+v.Reference+" est confirmée.",
 			"Votre réservation est modifiée : "+v.Reference+" remplace "+v.OldReference+". Les anciens billets ne sont plus valables.", 1)
 	}
+	advice := `<strong style="color:` + cInk + `">Le jour du départ :</strong> présentez-vous à l’agence ` + esc(v.Agency) + ` au moins 30 minutes avant, avec le QR code de chaque passager (sur votre téléphone ou imprimé).`
+	if v.Onboard {
+		title = "Votre billet acheté à bord"
+		advice = `<strong style="color:` + cInk + `">Pendant le voyage :</strong> ouvrez votre billet pour suivre le car et l’ajouter à vos voyages.`
+		text = strings.Replace(text, "Présentez-vous à l'agence au moins 30 minutes avant le départ.",
+			"Ouvrez votre billet pour suivre le car et l'ajouter à vos voyages.", 1)
+	}
 	body := h1(title) +
 		para(intro) +
 		ticket +
@@ -401,7 +409,7 @@ func BookingEmail(b Brand, to string, v BookingView) Email {
 		invoiceNote(v.InvoiceAttached) +
 		`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
 <td style="padding:14px 16px;background:` + cBg + `;border-radius:6px;font-size:13px;line-height:20px;color:` + cMuted + `">
-<strong style="color:` + cInk + `">Le jour du départ :</strong> présentez-vous à l’agence ` + esc(v.Agency) + ` au moins 30 minutes avant, avec le QR code de chaque passager (sur votre téléphone ou imprimé).
+` + advice + `
 </td></tr></table>`
 
 	return Email{
