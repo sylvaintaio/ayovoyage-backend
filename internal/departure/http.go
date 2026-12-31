@@ -278,6 +278,9 @@ func (h *Handler) ChangeStatus(ctx context.Context, p auth.Principal, id uuid.UU
 				return err
 			}
 		}
+		if err := h.recordEndStop(ctx, tx, q, d, p.ID); err != nil {
+			return err
+		}
 		if h.Parcels != nil {
 			if err := h.Parcels.OnDepartureStatus(ctx, q, id, status); err != nil {
 				return err
@@ -292,6 +295,54 @@ func (h *Handler) ChangeStatus(ctx context.Context, p auth.Principal, id uuid.UU
 			map[string]any{"status": before.Status}, map[string]any{"status": status, "reason": reason, "bookings_cancelled": cancelled})
 	})
 	return d, cancelled, err
+}
+
+// recordEndStop : un départ ou une arrivée déclarés par le statut (bouton « Déclarer le départ », back-office)
+// complètent le journal des arrêts. Sans cela, le contrôleur devrait redéclarer le premier arrêt et les
+// voyageurs verraient « en route vers » leur gare de départ. Arrêt déjà déclaré dans le journal : inchangé.
+func (h *Handler) recordEndStop(ctx context.Context, tx pgx.Tx, q *store.Queries, d store.Departure, staffID uuid.UUID) error {
+	if d.Status != "departed" && d.Status != "arrived" {
+		return nil
+	}
+	last, err := q.DepartureLastSeq(ctx, d.ID)
+	if err != nil {
+		return err
+	}
+	seq := int32(0)
+	if d.Status == "arrived" {
+		seq = last
+	}
+	visits, err := q.ListStopVisits(ctx, d.ID)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	var visit *store.DepartureStopVisit
+	for i, v := range visits {
+		if v.Seq != nil && *v.Seq >= seq {
+			visit = &visits[i]
+			break
+		}
+	}
+	if visit == nil {
+		if err := q.CloseOpenStopVisits(ctx, store.CloseOpenStopVisitsParams{DepartureID: d.ID, At: &now}); err != nil {
+			return err
+		}
+		v, err := q.InsertStopVisit(ctx, store.InsertStopVisitParams{CompanyID: d.CompanyID, DepartureID: d.ID, Seq: &seq,
+			Reason: "planned", ArrivedAt: now, RecordedBy: staffID})
+		if err != nil {
+			return err
+		}
+		visit = &v
+	}
+	if d.Status == "arrived" || visit.DepartedAt != nil || *visit.Seq != 0 {
+		return nil
+	}
+	if _, err := q.DepartStopVisit(ctx, store.DepartStopVisitParams{ID: visit.ID, DepartedAt: &now}); err != nil {
+		return err
+	}
+	// Voyageurs qui attendent plus loin : prévenus comme pour un départ déclaré dans le journal.
+	return h.Queue.InsertTx(ctx, tx, jobs.DepartureProgressArgs{DepartureID: d.ID, Seq: 0, DepartedAt: now})
 }
 
 // ---------------------------------------------------------------- Routes
