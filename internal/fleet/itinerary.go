@@ -22,7 +22,7 @@ type RouteStop struct {
 	AgencyID      *uuid.UUID `json:"agency_id,omitempty"`
 	OffsetMinutes int        `json:"offset_minutes" doc:"Minutes depuis l'heure de départ"`
 	PauseMinutes  int        `json:"pause_minutes"`
-	CanBoard      bool       `json:"can_board" doc:"Montée sur réservation (agences)"`
+	CanBoard      bool       `json:"can_board" doc:"Montée sur réservation, en agence ou à un point d'arrêt de la route"`
 	CanAlight     bool       `json:"can_alight"`
 }
 

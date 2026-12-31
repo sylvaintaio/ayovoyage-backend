@@ -138,7 +138,7 @@ func saveCrew(ctx context.Context, q *store.Queries, companyID, departureID uuid
 type StopVisitView struct {
 	ID         uuid.UUID  `json:"id"`
 	Seq        *int32     `json:"seq,omitempty" doc:"Arrêt prévu ; absent : arrêt imprévu"`
-	Reason     string     `json:"reason" enum:"planned,police,breakdown,puncture,pause,traffic,other"`
+	Reason     string     `json:"reason" enum:"planned,police,breakdown,puncture,pause,dropoff,pickup,traffic,other"`
 	Note       string     `json:"note,omitempty"`
 	ArrivedAt  time.Time  `json:"arrived_at"`
 	DepartedAt *time.Time `json:"departed_at,omitempty"`

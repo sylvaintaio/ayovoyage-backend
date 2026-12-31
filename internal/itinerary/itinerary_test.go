@@ -27,10 +27,17 @@ func TestValidate(t *testing.T) {
 	if err := Validate(line()); err != nil {
 		t.Fatalf("ligne valide refusée : %v", err)
 	}
+	village := line() // montée réservée à un carrefour, sans agence
+	village[2].CanBoard = true
+	if err := Validate(village); err != nil {
+		t.Errorf("montée hors agence refusée : %v", err)
+	}
+	if err := CheckSegment(village, 2, 3); err != nil {
+		t.Errorf("réservation depuis un arrêt sans agence refusée : %v", err)
+	}
 	cases := map[string]func([]Stop) []Stop{
 		"au moins 2":         func(s []Stop) []Stop { return s[:1] },
 		"premier = agence":   func(s []Stop) []Stop { s[0].AgencyID = nil; return s },
-		"montée en agence":   func(s []Stop) []Stop { s[2].CanBoard = true; return s },
 		"heures croissantes": func(s []Stop) []Stop { s[2].OffsetMinutes = 160; return s }, // avant la fin de la pause de Bohicon
 		"dernier descente":   func(s []Stop) []Stop { s[3].CanAlight = false; return s },
 		"point unique":       func(s []Stop) []Stop { s[2].StopPointID = s[1].StopPointID; return s },

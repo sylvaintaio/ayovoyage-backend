@@ -97,6 +97,18 @@ GROUP BY b.id
 HAVING bool_or(t.status = 'used') OR b.boarding_seq > @after_seq
 ORDER BY b.id;
 
+-- name: NextServedStop :one
+-- Prochain arrêt où le car s'arrête vraiment après after_seq : terminus, pause, agence, ou voyageur qui monte ou
+-- descend. Les autres points de la ligne sont traversés sans arrêt. -1 : aucun.
+SELECT COALESCE(min(s.seq), -1)::int AS seq
+FROM departure_stops s
+JOIN stop_points sp ON sp.id = s.stop_point_id
+WHERE s.departure_id = @departure_id AND s.seq > @after_seq
+  AND (s.pause_minutes > 0 OR sp.agency_id IS NOT NULL
+       OR s.seq = (SELECT max(x.seq) FROM departure_stops x WHERE x.departure_id = s.departure_id)
+       OR EXISTS (SELECT 1 FROM bookings b JOIN tickets t ON t.booking_id = b.id AND t.status IN ('valid', 'used')
+                  WHERE b.departure_id = s.departure_id AND b.status = 'confirmed' AND s.seq IN (b.boarding_seq, b.alighting_seq)));
+
 -- name: ListDepartureStaffIDs :many
 -- Contrôleur, chauffeur et autres membres d'équipage d'un départ.
 SELECT x.staff_id::uuid AS staff_id, x.role::text AS role FROM (

@@ -14,6 +14,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
 	"busvoyage/internal/auth"
@@ -22,6 +23,8 @@ import (
 	"busvoyage/internal/notify"
 	"busvoyage/internal/platform/database"
 	"busvoyage/internal/seed"
+	"busvoyage/internal/segment"
+	"busvoyage/internal/store"
 	"busvoyage/internal/testdb"
 )
 
@@ -531,10 +534,23 @@ func TestDepartureButtonAndSeatChoice(t *testing.T) {
 	state("stopped")
 	event("i2", map[string]any{"type": "departure"})
 	state("en_route")
+	// Personne à l'arrêt 1 ni 2 : le car va droit à l'arrêt 3. Les arrêts dépassés ne sont plus en vente.
+	event("i3", map[string]any{"type": "arrival", "seq": 3})
+	event("i4", map[string]any{"type": "departure"})
+	for seq, want := range map[int]bool{1: true, 2: true, 3: true, 4: false} {
+		if err := a.db.Tx(context.Background(), database.System(), func(_ pgx.Tx, q *store.Queries) error {
+			if gone, err := segment.Departed(context.Background(), q, dep, seq); err != nil || gone != want {
+				t.Errorf("arrêt %d dépassé : %v (%v), attendu %v", seq, gone, err, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	a.want(200, agent, "POST", base+"/status", map[string]any{"status": "arrived"})
 	state("arrived")
-	if v := visits(); len(v) != 3 {
-		t.Errorf("journal à l'arrivée : %d arrêts, attendu 3", len(v))
+	if v := visits(); len(v) != 4 {
+		t.Errorf("journal à l'arrivée : %d arrêts, attendu 4", len(v))
 	}
 }
 
@@ -627,12 +643,30 @@ func TestTripFeedback(t *testing.T) {
 		t.Errorf("arrêt imprévu : %d et %d notifications", notes(near, "unplanned_stop"), notes(far, "unplanned_stop"))
 	}
 	event(map[string]any{"type": "departure"})
+	// Pause : annoncée. Descente d'un voyageur en route : visible dans le suivi, sans notification.
+	event(map[string]any{"type": "arrival", "reason": "pause", "note": "15 min environ"})
+	unplanned()
+	event(map[string]any{"type": "departure"})
+	if n := testdb.One[int](t, a.db, "SELECT count(*)::int FROM inbox_messages WHERE customer_id = $1 AND title = 'Pause en cours de route'", near.ID); n != 1 {
+		t.Errorf("pause : %d notifications", n)
+	}
+	event(map[string]any{"type": "arrival", "reason": "dropoff"})
+	unplanned()
+	event(map[string]any{"type": "departure"})
+	if notes(near, "unplanned_stop") != 2 {
+		t.Errorf("descente d'un voyageur : %d notifications, attendu 2", notes(near, "unplanned_stop"))
+	}
 	event(map[string]any{"type": "arrival", "seq": 1})
 	event(map[string]any{"type": "departure"})
-	if err := (&notify.DepartureProgressWorker{N: notifier}).Work(context.Background(), &river.Job[jobs.DepartureProgressArgs]{
-		Args: jobs.DepartureProgressArgs{DepartureID: dep, Seq: 1, DepartedAt: time.Now()}}); err != nil {
-		t.Fatal(err)
+	// Arrêt 2 (descente du voyageur) : annoncé dès qu'aucun arrêt n'est desservi avant lui.
+	progress := func(seq int) {
+		t.Helper()
+		if err := (&notify.DepartureProgressWorker{N: notifier}).Work(context.Background(), &river.Job[jobs.DepartureProgressArgs]{
+			Args: jobs.DepartureProgressArgs{DepartureID: dep, Seq: seq, DepartedAt: time.Now()}}); err != nil {
+			t.Fatal(err)
+		}
 	}
+	progress(1)
 	if notes(near, "arrival_soon") != 1 || notes(far, "arrival_soon") != 0 {
 		t.Errorf("prochaine descente : %d et %d notifications", notes(near, "arrival_soon"), notes(far, "arrival_soon"))
 	}
@@ -645,7 +679,7 @@ func TestTripFeedback(t *testing.T) {
 	}
 	public := a.want(200, auth.Principal{}, "GET", "/v1/public/trips/"+token, nil)
 	raw, _ := json.Marshal(public)
-	if len(public["visits"].([]any)) != 3 {
+	if len(public["visits"].([]any)) != 5 {
 		t.Errorf("arrêts publics : %s", raw)
 	}
 	for _, private := range []string{"Awa", "Koffi", "+229", agent.ID.String(), driver.ID.String()} {
@@ -659,6 +693,11 @@ func TestTripFeedback(t *testing.T) {
 	input := map[string]any{"rating": 5, "driver": 2, "controller": 4, "crew_comment": "Conduite trop rapide", "publish_consent": true}
 	a.want(409, near, "POST", review(nearBooking), input)
 	event(map[string]any{"type": "arrival", "seq": 2})
+	// Arrêts suivants sans voyageur : traversés, le prochain arrêt annoncé est le terminus.
+	progress(2)
+	if notes(far, "arrival_soon") != 1 {
+		t.Errorf("terminus après des arrêts sans voyageur : %d notifications", notes(far, "arrival_soon"))
+	}
 	if a.want(200, far, "GET", review(farBooking), nil)["allowed"] != false {
 		t.Error("avis ouvert avant l'arrivée")
 	}
@@ -681,4 +720,56 @@ func TestTripFeedback(t *testing.T) {
 	testdb.Exec(t, a.db, `UPDATE departures SET status = 'arrived', departure_at = now() - interval '32 hours',
 		arrival_eta = now() - interval '25 hours' WHERE id = $1`, dep)
 	a.want(410, auth.Principal{}, "GET", "/v1/public/trips/"+token, nil)
+}
+
+// TestBookFromVillage : un voyageur réserve au départ d'un village sans agence, sur la route ; le car vient l'y
+// prendre et le contrôleur le voit attendu à cet arrêt.
+func TestBookFromVillage(t *testing.T) {
+	a := newAPI(t)
+	admin, agent := a.staff(seed.AdminEmail), a.staff(seed.AgentEmail)
+	agencyStop := func(slug string) string {
+		return testdb.One[string](t, a.db, `SELECT sp.id::text FROM stop_points sp JOIN cities c ON c.id = sp.city_id
+			WHERE c.slug = $1 AND sp.agency_id IS NOT NULL ORDER BY sp.name LIMIT 1`, slug)
+	}
+	kilibo := a.want(200, admin, "POST", "/v1/admin/cities", map[string]any{"name": "Kilibo"})
+	stop := a.want(200, admin, "POST", "/v1/admin/stop-points", map[string]any{"city_id": kilibo["id"], "name": "Carrefour Kilibo",
+		"address": "", "is_active": true})
+	route := a.want(200, admin, "POST", "/v1/admin/routes", map[string]any{"name": "Cotonou → Natitingou (villages)", "base_price": 10000,
+		"pricing_mode": "grid", "included_baggage_kg": 20, "is_active": true,
+		"fares": []any{map[string]any{"from_city_id": kilibo["id"], "price": 4000,
+			"to_city_id": testdb.One[string](t, a.db, "SELECT id::text FROM cities WHERE slug = 'natitingou'")}},
+		"stops": []any{
+			map[string]any{"stop_point_id": agencyStop("cotonou"), "offset_minutes": 0, "can_board": true, "can_alight": false},
+			map[string]any{"stop_point_id": agencyStop("bohicon"), "offset_minutes": 150, "pause_minutes": 15, "can_board": true, "can_alight": true},
+			map[string]any{"stop_point_id": stop["id"], "offset_minutes": 330, "can_board": true, "can_alight": true},
+			map[string]any{"stop_point_id": agencyStop("natitingou"), "offset_minutes": 600, "can_board": false, "can_alight": true}}})
+	at := time.Now().AddDate(0, 0, 20).Truncate(24 * time.Hour).Add(6 * time.Hour)
+	testdb.Exec(t, a.db, "DELETE FROM departures d WHERE d.departure_at::date = $1::date AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.departure_id = d.id)", at)
+	dep := a.want(201, admin, "POST", "/v1/admin/departures", map[string]any{"route_id": route["id"], "departure_at": at, "agent_id": agent.ID,
+		"bus_id": testdb.One[string](t, a.db, "SELECT id::text FROM buses ORDER BY plate_number LIMIT 1")})
+
+	found := a.want(200, auth.Principal{}, "GET", "/v1/public/departures/search?from=kilibo&to=natitingou&date="+at.Format(time.DateOnly), nil)["list"].([]any)
+	if len(found) != 1 {
+		t.Fatalf("Kilibo → Natitingou : %d départs, attendu 1", len(found))
+	}
+	r := found[0].(map[string]any)
+	if r["boarding_seq"] != 2.0 || r["base_price"] != 4000.0 || r["origin_agency_name"] != "Carrefour Kilibo" {
+		t.Errorf("recherche : %v", r)
+	}
+	traveller := auth.Principal{Type: auth.SubjectCustomer, ID: testdb.One[uuid.UUID](t, a.db,
+		"INSERT INTO customers (phone, full_name, referral_code) VALUES ('+2290197112255', 'Awa Kilibo', 'KILIBO1') RETURNING id")}
+	code, b := a.call(traveller, "POST", "/v1/bookings", map[string]any{"departure_id": r["id"], "boarding_seq": 2, "alighting_seq": 3,
+		"contact_name": "Awa Kilibo", "contact_phone": "+2290197112255", "passengers": []any{map[string]any{"name": "Awa Kilibo"}}})
+	if code >= 300 {
+		t.Fatalf("réservation : %d %v", code, b)
+	}
+	id := testdb.One[string](t, a.db, "SELECT id::text FROM bookings WHERE contact_phone = '+2290197112255'")
+	a.want(200, admin, "POST", "/v1/admin/bookings/"+id+"/collect", map[string]any{"method": "cash",
+		"agency_id": testdb.One[string](t, a.db, "SELECT agency_id::text FROM stop_points WHERE id = $1", agencyStop("cotonou"))})
+
+	testdb.Exec(t, a.db, "UPDATE departures SET departure_at = now(), arrival_eta = now() + interval '10 hours' WHERE id = $1", dep["id"])
+	list := a.want(200, agent, "GET", "/v1/agent/departures/"+dep["id"].(string)+"/manifest", nil)["passengers"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["boarding_seq"] != 2.0 {
+		t.Errorf("liste du contrôleur : %v", list)
+	}
 }
