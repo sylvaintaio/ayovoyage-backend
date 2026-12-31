@@ -1628,7 +1628,17 @@ func (q *Queries) ListCompanyBookings(ctx context.Context, arg ListCompanyBookin
 }
 
 const listCustomerBookings = `-- name: ListCustomerBookings :many
-SELECT b.id, b.company_id, b.reference, b.departure_id, b.customer_id, b.channel, b.agency_id, b.created_by_staff_id, b.status, b.contact_name, b.contact_phone, b.contact_email, b.subtotal_amount, b.discount_amount, b.loyalty_points_used, b.loyalty_points_amount, b.total_amount, b.currency, b.expires_at, b.confirmed_at, b.cancelled_at, b.cancel_reason, b.created_at, b.updated_at, b.changed_from_booking_id, b.change_count, b.change_fee_amount, b.change_credit_amount, b.reminder_sent_at, b.day_reminder_sent_at, b.billing_name, b.billing_tax_id, b.payment_mode, b.pay_by, b.pay_reminder_sent_at, b.promo_code_id, b.promo_code, b.promo_amount, b.early_bird_amount, b.referral_amount, b.boarding_seq, b.alighting_seq, b.client_sale_id, b.sold_offline, d.departure_at, r.name AS route_name, co.name AS company_name
+SELECT b.id, b.company_id, b.reference, b.departure_id, b.customer_id, b.channel, b.agency_id, b.created_by_staff_id, b.status, b.contact_name, b.contact_phone, b.contact_email, b.subtotal_amount, b.discount_amount, b.loyalty_points_used, b.loyalty_points_amount, b.total_amount, b.currency, b.expires_at, b.confirmed_at, b.cancelled_at, b.cancel_reason, b.created_at, b.updated_at, b.changed_from_booking_id, b.change_count, b.change_fee_amount, b.change_credit_amount, b.reminder_sent_at, b.day_reminder_sent_at, b.billing_name, b.billing_tax_id, b.payment_mode, b.pay_by, b.pay_reminder_sent_at, b.promo_code_id, b.promo_code, b.promo_amount, b.early_bird_amount, b.referral_amount, b.boarding_seq, b.alighting_seq, b.client_sale_id, b.sold_offline, d.departure_at, r.name AS route_name, co.name AS company_name,
+       (CASE
+            WHEN d.status = 'cancelled' THEN 'cancelled'
+            WHEN d.status = 'arrived' OR EXISTS (
+                SELECT 1 FROM departure_stop_visits v WHERE v.departure_id = d.id AND v.seq >= b.alighting_seq) THEN 'arrived'
+            WHEN d.status = 'departed' AND EXISTS (
+                SELECT 1 FROM departure_stop_visits v WHERE v.departure_id = d.id AND v.departed_at IS NULL) THEN 'stopped'
+            WHEN d.status = 'departed' THEN 'en_route'
+            WHEN d.status = 'boarding' THEN 'boarding'
+            ELSE 'scheduled'
+        END)::text AS trip_state
 FROM bookings b
 JOIN departures d ON d.id = b.departure_id
 JOIN routes r ON r.id = d.route_id
@@ -1694,8 +1704,10 @@ type ListCustomerBookingsRow struct {
 	DepartureAt          time.Time
 	RouteName            string
 	CompanyName          string
+	TripState            string
 }
 
+// trip_state : où en est le car pour ce voyageur (arrivé dès que le car atteint son arrêt de descente).
 func (q *Queries) ListCustomerBookings(ctx context.Context, arg ListCustomerBookingsParams) ([]ListCustomerBookingsRow, error) {
 	rows, err := q.db.Query(ctx, listCustomerBookings,
 		arg.CustomerID,
@@ -1758,6 +1770,7 @@ func (q *Queries) ListCustomerBookings(ctx context.Context, arg ListCustomerBook
 			&i.DepartureAt,
 			&i.RouteName,
 			&i.CompanyName,
+			&i.TripState,
 		); err != nil {
 			return nil, err
 		}

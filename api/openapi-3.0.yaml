@@ -814,6 +814,16 @@ components:
           description: Montant à payer
           format: int64
           type: integer
+        trip_state:
+          description: "Liste de mes réservations : où en est le car (stopped : à l'arrêt ; arrived : arrêt de descente atteint)"
+          enum:
+            - scheduled
+            - boarding
+            - en_route
+            - stopped
+            - arrived
+            - cancelled
+          type: string
       required:
         - id
         - reference
@@ -971,6 +981,16 @@ components:
           description: Montant à payer
           format: int64
           type: integer
+        trip_state:
+          description: "Liste de mes réservations : où en est le car (stopped : à l'arrêt ; arrived : arrêt de descente atteint)"
+          enum:
+            - scheduled
+            - boarding
+            - en_route
+            - stopped
+            - arrived
+            - cancelled
+          type: string
       required:
         - departure
         - seats
@@ -14990,6 +15010,76 @@ paths:
         - bearerAuth: []
         - cookieAuth: []
       summary: Scanner un billet (en ligne)
+      tags:
+        - Agent — Embarquement
+  /v1/agent/departures/{id}/seats:
+    get:
+      description: |-
+        États des sièges sur le tronçon demandé, prix de la vente à bord compris. Réservé au contrôleur du départ qui a le droit `onboard.sell` (et à l'administrateur). Les places de son quota sont `available`.
+
+        Réservé au **personnel** — rôles : `company_admin`, `agency_manager`, `boarding_agent`, `driver`.
+      operationId: get-agent-onboard-seats
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - description: Indice de l'arrêt de montée
+          explode: false
+          in: query
+          name: boarding
+          required: true
+          schema:
+            description: Indice de l'arrêt de montée
+            format: int64
+            minimum: 0
+            type: integer
+        - description: Indice de l'arrêt de descente
+          explode: false
+          in: query
+          name: alighting
+          required: true
+          schema:
+            description: Indice de l'arrêt de descente
+            format: int64
+            minimum: 1
+            type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SeatMap"
+          description: OK
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unauthorized
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Forbidden
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Internal Server Error
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      summary: Plan du car pour choisir les sièges vendus à bord
       tags:
         - Agent — Embarquement
   /v1/agent/departures/{id}/status:

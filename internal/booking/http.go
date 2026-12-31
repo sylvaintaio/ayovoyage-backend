@@ -97,6 +97,7 @@ type Booking struct {
 	DepartureAt         *time.Time `json:"departure_at,omitempty"`
 	RouteName           string     `json:"route_name,omitempty"`
 	CompanyName         string     `json:"company_name,omitempty"`
+	TripState           string     `json:"trip_state,omitempty" enum:"scheduled,boarding,en_route,stopped,arrived,cancelled" doc:"Liste de mes réservations : où en est le car (stopped : à l'arrêt ; arrived : arrêt de descente atteint)"`
 	ChangedFromID       *uuid.UUID `json:"changed_from_booking_id,omitempty" doc:"Réservation remplacée par celle-ci (modification)"`
 	ChangeCount         int32      `json:"change_count"`
 	ChangeFeeAmount     int64      `json:"change_fee_amount" doc:"Frais de modification inclus dans total_amount"`
@@ -249,7 +250,7 @@ func (s *Service) Register(api huma.API) {
 						TotalAmount: r.TotalAmount, Currency: r.Currency, ExpiresAt: r.ExpiresAt, ConfirmedAt: r.ConfirmedAt,
 						CancelledAt: r.CancelledAt, CancelReason: r.CancelReason, CreatedAt: r.CreatedAt})
 					dep := r.DepartureAt
-					b.DepartureAt, b.RouteName, b.CompanyName = &dep, r.RouteName, r.CompanyName
+					b.DepartureAt, b.RouteName, b.CompanyName, b.TripState = &dep, r.RouteName, r.CompanyName, r.TripState
 					out.Body = append(out.Body, b)
 				}
 				return err

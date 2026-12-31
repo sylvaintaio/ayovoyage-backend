@@ -49,7 +49,18 @@ WHERE bs.booking_id = $1
 ORDER BY bs.seat_label;
 
 -- name: ListCustomerBookings :many
-SELECT b.*, d.departure_at, r.name AS route_name, co.name AS company_name
+-- trip_state : où en est le car pour ce voyageur (arrivé dès que le car atteint son arrêt de descente).
+SELECT b.*, d.departure_at, r.name AS route_name, co.name AS company_name,
+       (CASE
+            WHEN d.status = 'cancelled' THEN 'cancelled'
+            WHEN d.status = 'arrived' OR EXISTS (
+                SELECT 1 FROM departure_stop_visits v WHERE v.departure_id = d.id AND v.seq >= b.alighting_seq) THEN 'arrived'
+            WHEN d.status = 'departed' AND EXISTS (
+                SELECT 1 FROM departure_stop_visits v WHERE v.departure_id = d.id AND v.departed_at IS NULL) THEN 'stopped'
+            WHEN d.status = 'departed' THEN 'en_route'
+            WHEN d.status = 'boarding' THEN 'boarding'
+            ELSE 'scheduled'
+        END)::text AS trip_state
 FROM bookings b
 JOIN departures d ON d.id = b.departure_id
 JOIN routes r ON r.id = d.route_id

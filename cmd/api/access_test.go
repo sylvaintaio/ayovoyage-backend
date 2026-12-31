@@ -155,12 +155,13 @@ func (a *api) hire(email, role, city string) auth.Principal {
 	return a.staff(email)
 }
 
+// departure : départ programmé d'une ligne à plusieurs arrêts si la ville en a (sinon le résultat dépendrait de l'heure du test).
 func (a *api) departure(from string, offset int) uuid.UUID {
 	a.t.Helper()
 	return testdb.One[uuid.UUID](a.t, a.db, `SELECT d.id FROM departures d JOIN routes r ON r.id = d.route_id
 		JOIN agencies a ON a.id = r.origin_agency_id JOIN cities c ON c.id = a.city_id
 		WHERE c.slug = $1 AND d.status = 'scheduled' AND d.departure_at > now() + interval '30 hours'
-		ORDER BY d.departure_at OFFSET $2 LIMIT 1`, from, offset)
+		ORDER BY EXISTS (SELECT 1 FROM departure_stops s WHERE s.departure_id = d.id AND s.seq >= 5) DESC, d.departure_at OFFSET $2 LIMIT 1`, from, offset)
 }
 
 func TestAgencyScope(t *testing.T) {
@@ -443,6 +444,98 @@ func TestOnboardSellPermission(t *testing.T) {
 	a.want(200, admin, "PUT", person, map[string]any{"granted": []string{}, "revoked": []string{}})
 	manifest(true)
 	send(200, sale(false))
+}
+
+// TestDepartureButtonAndSeatChoice : le bouton « Déclarer le départ » vaut départ du premier arrêt (journal,
+// suivi et liste du voyageur), et le contrôleur choisit sur le plan les sièges qu'il vend.
+func TestDepartureButtonAndSeatChoice(t *testing.T) {
+	a := newAPI(t)
+	agent := a.staff(seed.AgentEmail)
+	device := testdb.One[uuid.UUID](t, a.db, "SELECT id FROM devices WHERE staff_id = $1", agent.ID).String()
+	dep := a.departure("cotonou", 0)
+	testdb.Exec(t, a.db, "UPDATE departures SET agent_id = $1, departure_at = now(), arrival_eta = now() + interval '7 hours' WHERE id = $2", agent.ID, dep)
+	base := "/v1/agent/departures/" + dep.String()
+
+	seats := func() map[string]map[string]any {
+		t.Helper()
+		out := map[string]map[string]any{}
+		for _, c := range a.want(200, agent, "GET", base+"/seats?boarding=0&alighting=5", nil)["cells"].([]any) {
+			if cell := c.(map[string]any); cell["kind"] == "seat" {
+				out[cell["id"].(string)] = cell
+			}
+		}
+		return out
+	}
+	a.want(200, a.staff(seed.AdminEmail), "PUT", "/v1/admin/departures/"+dep.String()+"/onboard-quota", map[string]any{"seats": 2})
+	quota := testdb.One[string](t, a.db, "SELECT seat_cell_id::text FROM departure_blocked_seats WHERE departure_id = $1 AND kind = 'onboard' LIMIT 1", dep)
+	free := ""
+	for id, c := range seats() {
+		if c["state"] == "available" && id != quota {
+			free = id
+		}
+	}
+	if s := seats()[quota]; s["state"] != "available" {
+		t.Errorf("place du quota : %v, attendu libre pour le contrôleur", s["state"])
+	}
+	price := seats()[quota]["price"].(float64) + seats()[free]["price"].(float64)
+	sale := func(id string) map[string]any {
+		return map[string]any{"sales": []any{map[string]any{"client_sale_id": id, "boarding_seq": 0, "alighting_seq": 5,
+			"contact_phone": "+2290197112244", "sold_at": time.Now(),
+			"passengers": []map[string]any{{"name": "Awa", "seat_id": quota}, {"name": "Koffi", "seat_id": free}}}}}
+	}
+	r := a.want(200, agent, "POST", base+"/sales", sale("choix-1"), device)["list"].([]any)[0].(map[string]any)
+	b := r["booking"].(map[string]any)
+	if b["total_amount"].(float64) != price {
+		t.Errorf("prix : %v, annoncé sur le plan %v", b["total_amount"], price)
+	}
+	for i, want := range []string{quota, free} {
+		if got := b["seats"].([]any)[i].(map[string]any)["seat_id"]; got != want {
+			t.Errorf("siège %d : %v, choisi %v", i, got, want)
+		}
+	}
+	if s := seats()[free]["state"]; s != "boarded" {
+		t.Errorf("siège vendu : %v sur le plan", s)
+	}
+	a.want(409, agent, "POST", base+"/sales", sale("choix-2"), device) // déjà pris : refusé, jamais remplacé en silence
+	a.want(422, agent, "GET", base+"/seats?boarding=5&alighting=5", nil)
+	stranger := agent
+	stranger.ID = uuid.New()
+	a.want(404, stranger, "GET", base+"/seats?boarding=0&alighting=5", nil)
+
+	traveller := auth.Principal{Type: auth.SubjectCustomer,
+		ID: testdb.One[uuid.UUID](t, a.db, "SELECT customer_id FROM bookings WHERE id = $1", b["id"])}
+	state := func(want string) {
+		t.Helper()
+		if got := a.want(200, traveller, "GET", "/v1/bookings", nil)["list"].([]any)[0].(map[string]any)["trip_state"]; got != want {
+			t.Errorf("liste des voyages : %v, attendu %s", got, want)
+		}
+	}
+	visits := func() []any {
+		t.Helper()
+		return a.want(200, traveller, "GET", "/v1/bookings/"+b["id"].(string)+"/trip", nil)["visits"].([]any)
+	}
+	event := func(id string, e map[string]any) {
+		t.Helper()
+		e["client_id"], e["at"] = id, time.Now()
+		a.want(200, agent, "POST", base+"/stop-events", map[string]any{"events": []any{e}}, device)
+	}
+	state("scheduled")
+	a.want(200, agent, "POST", base+"/status", map[string]any{"status": "boarding"})
+	state("boarding")
+	a.want(200, agent, "POST", base+"/status", map[string]any{"status": "departed"})
+	state("en_route")
+	if v := visits(); len(v) != 1 || v[0].(map[string]any)["departed_at"] == nil {
+		t.Errorf("journal après « Déclarer le départ » : %v", v)
+	}
+	event("i1", map[string]any{"type": "arrival", "reason": "police"})
+	state("stopped")
+	event("i2", map[string]any{"type": "departure"})
+	state("en_route")
+	a.want(200, agent, "POST", base+"/status", map[string]any{"status": "arrived"})
+	state("arrived")
+	if v := visits(); len(v) != 3 {
+		t.Errorf("journal à l'arrivée : %d arrêts, attendu 3", len(v))
+	}
 }
 
 // TestTravellerSeesStops : un voyageur (ici monté en route, reconnu par son téléphone) voit chaque arrêt et

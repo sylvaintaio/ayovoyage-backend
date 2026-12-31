@@ -102,6 +102,34 @@ func (h *Handler) registerOnboardSales(api huma.API) {
 			return out, apix.Err(err)
 		})
 
+	huma.Register(api, apix.WithDescription(apix.Op("get-agent-onboard-seats", http.MethodGet, "/v1/agent/departures/{id}/seats", tagAgent,
+		"Plan du car pour choisir les sièges vendus à bord", apix.Staff, fieldRoles...),
+		"États des sièges sur le tronçon demandé, prix de la vente à bord compris. Réservé au contrôleur du départ qui a le "+
+			"droit `onboard.sell` (et à l'administrateur). Les places de son quota sont `available`."),
+		func(ctx context.Context, in *struct {
+			ID        uuid.UUID `path:"id"`
+			Boarding  int       `query:"boarding" minimum:"0" required:"true" doc:"Indice de l'arrêt de montée"`
+			Alighting int       `query:"alighting" minimum:"1" required:"true" doc:"Indice de l'arrêt de descente"`
+		}) (*struct{ Body departure.SeatMap }, error) {
+			p := auth.MustFromContext(ctx)
+			out := &struct{ Body departure.SeatMap }{}
+			err := h.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
+				d, acc, err := h.loadDeparture(ctx, q, p, in.ID, true)
+				if err != nil {
+					return err
+				}
+				if !acc.controller && p.Role != auth.RoleCompanyAdmin {
+					return huma.Error403Forbidden("Réservé au contrôleur du départ")
+				}
+				if !p.Can(auth.PermOnboardSell) {
+					return huma.Error403Forbidden("Vous n'avez pas le droit de vendre à bord")
+				}
+				out.Body, err = departure.OnboardSeatMap(ctx, q, d, &in.Boarding, &in.Alighting)
+				return err
+			})
+			return out, apix.Err(err)
+		})
+
 	huma.Register(api, apix.Op("get-agent-onboard", http.MethodGet, "/v1/agent/departures/{id}/onboard", tagAgent,
 		"Mes ventes à bord et ma caisse", apix.Staff, fieldRoles...),
 		func(ctx context.Context, in *struct {

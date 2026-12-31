@@ -57,6 +57,33 @@ func LoadOnboardSeats(ctx context.Context, q *store.Queries, companyID, departur
 	return out, nil
 }
 
+// OnboardSeatMap : plan du car pour vendre à bord sur un tronçon. Les places du quota du contrôleur, bloquées
+// pour les autres canaux, y sont libres. Le prix de chaque siège est celui de la vente à bord (sans remise).
+func OnboardSeatMap(ctx context.Context, q *store.Queries, d store.Departure, boarding, alighting *int) (SeatMap, error) {
+	trip, err := segment.PlanOnboard(ctx, q, d, boarding, alighting)
+	if err != nil {
+		return SeatMap{}, err
+	}
+	sm, _, err := LoadSeatMap(ctx, q, d.CompanyID, d.ID, d.LayoutID, trip.UnitPrice, trip.Boarding, trip.Alighting, false)
+	if err != nil {
+		return sm, err
+	}
+	quota, err := q.ListOnboardSeats(ctx, d.ID)
+	if err != nil {
+		return sm, err
+	}
+	mine := map[uuid.UUID]bool{}
+	for _, s := range quota {
+		mine[s.ID] = true
+	}
+	for i, c := range sm.Cells {
+		if c.State == "blocked" && mine[c.ID] {
+			sm.Cells[i].State = "available"
+		}
+	}
+	return sm, nil
+}
+
 // applyDefaultQuota : quota de la compagnie appliqué à un nouveau départ.
 func applyDefaultQuota(ctx context.Context, q *store.Queries, d store.Departure, by *uuid.UUID) (int, error) {
 	co, err := q.GetCompany(ctx, d.CompanyID)
