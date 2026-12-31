@@ -366,3 +366,15 @@ FROM agencies a
 JOIN cities c ON c.id = a.city_id
 WHERE a.company_id = @company_id AND a.is_active AND 'ticketing' = ANY (a.services)
 ORDER BY c.name, a.name;
+
+-- name: BookingInAgencyScope :one
+-- Réservation d'une agence : le car en part, le voyageur y monte, ou elle l'a vendue.
+SELECT EXISTS (
+    SELECT 1 FROM bookings b
+    JOIN departures d ON d.id = b.departure_id
+    JOIN routes r ON r.id = d.route_id
+    WHERE b.id = @booking_id
+      AND (b.agency_id = @agency_id::uuid OR r.origin_agency_id = @agency_id::uuid
+           OR EXISTS (SELECT 1 FROM departure_stops ds JOIN stop_points sp ON sp.id = ds.stop_point_id
+                      WHERE ds.departure_id = b.departure_id AND ds.seq = b.boarding_seq AND sp.agency_id = @agency_id::uuid))
+)::boolean;

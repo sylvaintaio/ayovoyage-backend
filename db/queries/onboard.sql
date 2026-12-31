@@ -52,6 +52,11 @@ FROM bookings b
 JOIN payments p ON p.booking_id = b.id AND p.provider = 'cash' AND p.status IN ('succeeded', 'refunded')
 WHERE b.departure_id = @departure_id AND b.channel = 'onboard';
 
+-- name: OnboardIssuesCash :one
+-- Espèces encaissées pour des ventes en anomalie, pas encore régularisées.
+SELECT COALESCE(sum(amount), 0)::bigint FROM onboard_sale_issues
+WHERE departure_id = @departure_id AND resolved_at IS NULL;
+
 -- name: InsertOnboardSaleIssue :one
 INSERT INTO onboard_sale_issues (company_id, departure_id, staff_id, client_sale_id, reason, amount, payload, sold_at)
 VALUES (@company_id, @departure_id, @staff_id, @client_sale_id, @reason, @amount, @payload, @sold_at)
@@ -72,12 +77,14 @@ UPDATE onboard_sale_issues SET resolved_at = now(), resolved_by = @resolved_by, 
 WHERE id = @id AND departure_id = @departure_id AND resolved_at IS NULL
 RETURNING *;
 
--- name: GetOnboardCashHandover :one
+-- name: ListOnboardCashHandovers :many
+-- Remises de la caisse de bord (complément possible si des ventes arrivent après la première).
 SELECT h.*, s.full_name AS received_by_name, a.name AS agency_name
 FROM onboard_cash_handovers h
 JOIN staff_users s ON s.id = h.received_by
 JOIN agencies a ON a.id = h.agency_id
-WHERE h.departure_id = @departure_id;
+WHERE h.departure_id = @departure_id
+ORDER BY h.received_at;
 
 -- name: InsertOnboardCashHandover :one
 INSERT INTO onboard_cash_handovers (company_id, departure_id, controller_id, agency_id, expected_cash, counted_cash, sales_count, note, received_by)

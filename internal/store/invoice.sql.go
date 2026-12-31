@@ -804,7 +804,7 @@ func (q *Queries) ListParcelInvoices(ctx context.Context, parcelID *uuid.UUID) (
 }
 
 const listUninvoicedBookingPayments = `-- name: ListUninvoicedBookingPayments :many
-SELECT p.id, p.company_id, p.booking_id, p.provider, p.method, p.amount, p.currency, p.status, p.provider_reference, p.checkout_url, p.payer_phone, p.idempotency_key, p.agency_id, p.received_by_staff_id, p.failure_reason, p.succeeded_at, p.created_at, p.updated_at, p.parcel_id FROM payments p
+SELECT p.id, p.company_id, p.booking_id, p.provider, p.method, p.amount, p.currency, p.status, p.provider_reference, p.checkout_url, p.payer_phone, p.idempotency_key, p.agency_id, p.received_by_staff_id, p.failure_reason, p.succeeded_at, p.created_at, p.updated_at, p.parcel_id, p.checked_at FROM payments p
 WHERE p.booking_id = $1 AND p.status = 'succeeded'
   AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.payment_id = p.id)
 ORDER BY p.succeeded_at
@@ -840,6 +840,7 @@ func (q *Queries) ListUninvoicedBookingPayments(ctx context.Context, bookingID *
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ParcelID,
+			&i.CheckedAt,
 		); err != nil {
 			return nil, err
 		}

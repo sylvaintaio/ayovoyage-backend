@@ -134,7 +134,7 @@ func (s *Service) normPhone(raw, label string) (string, error) {
 
 // staffAgency : agence de l'agent, ou celle choisie par un administrateur.
 func staffAgency(p auth.Principal, requested *uuid.UUID) (uuid.UUID, error) {
-	if requested != nil && (p.AgencyID == nil || p.Role == auth.RoleCompanyAdmin) {
+	if requested != nil && (p.AgencyID == nil || p.Can(auth.PermAllAgencies)) {
 		return *requested, nil
 	}
 	if p.AgencyID == nil {
@@ -652,7 +652,7 @@ func (s *Service) Deliver(ctx context.Context, p auth.Principal, id uuid.UUID, i
 		if parcel.Status != "ready" {
 			return huma.Error409Conflict("Le colis n'est pas disponible au retrait (" + statusLabels[parcel.Status] + ")")
 		}
-		if p.Role != auth.RoleCompanyAdmin && (p.AgencyID == nil || parcel.CurrentAgencyID == nil || *p.AgencyID != *parcel.CurrentAgencyID) {
+		if !p.Can(auth.PermAllAgencies) && (parcel.CurrentAgencyID == nil || !p.CanUseAgency(*parcel.CurrentAgencyID)) {
 			return huma.Error403Forbidden("Le colis doit être remis par son agence de retrait")
 		}
 		proof, identity := "otp", (*string)(nil)

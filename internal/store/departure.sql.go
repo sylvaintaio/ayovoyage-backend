@@ -68,7 +68,7 @@ func (q *Queries) BusHasOverlappingDeparture(ctx context.Context, arg BusHasOver
 const changeDepartureBus = `-- name: ChangeDepartureBus :one
 UPDATE departures SET bus_id = $1, layout_id = $2, schedule_override = schedule_id IS NOT NULL
 WHERE id = $3 AND company_id = $4
-RETURNING id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override
+RETURNING id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override, track_token
 `
 
 type ChangeDepartureBusParams struct {
@@ -104,6 +104,7 @@ func (q *Queries) ChangeDepartureBus(ctx context.Context, arg ChangeDepartureBus
 		&i.ScheduleID,
 		&i.ServiceDate,
 		&i.ScheduleOverride,
+		&i.TrackToken,
 	)
 	return i, err
 }
@@ -113,7 +114,7 @@ INSERT INTO departures (company_id, route_id, bus_id, layout_id, departure_at, a
                         driver_id, agent_id, notes, schedule_id, service_date)
 VALUES ($1, $2, $3, $4, $5, $6, $7,
         $8, $9, $10, $11, $12)
-RETURNING id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override
+RETURNING id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override, track_token
 `
 
 type CreateDepartureParams struct {
@@ -165,6 +166,7 @@ func (q *Queries) CreateDeparture(ctx context.Context, arg CreateDepartureParams
 		&i.ScheduleID,
 		&i.ServiceDate,
 		&i.ScheduleOverride,
+		&i.TrackToken,
 	)
 	return i, err
 }
@@ -191,7 +193,7 @@ func (q *Queries) DepartureHasActiveSeats(ctx context.Context, departureID uuid.
 }
 
 const getDeparture = `-- name: GetDeparture :one
-SELECT id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override FROM departures WHERE id = $1
+SELECT id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override, track_token FROM departures WHERE id = $1
 `
 
 func (q *Queries) GetDeparture(ctx context.Context, id uuid.UUID) (Departure, error) {
@@ -215,6 +217,37 @@ func (q *Queries) GetDeparture(ctx context.Context, id uuid.UUID) (Departure, er
 		&i.ScheduleID,
 		&i.ServiceDate,
 		&i.ScheduleOverride,
+		&i.TrackToken,
+	)
+	return i, err
+}
+
+const getDepartureByTrackToken = `-- name: GetDepartureByTrackToken :one
+SELECT id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override, track_token FROM departures WHERE track_token = $1
+`
+
+func (q *Queries) GetDepartureByTrackToken(ctx context.Context, trackToken string) (Departure, error) {
+	row := q.db.QueryRow(ctx, getDepartureByTrackToken, trackToken)
+	var i Departure
+	err := row.Scan(
+		&i.ID,
+		&i.CompanyID,
+		&i.RouteID,
+		&i.BusID,
+		&i.LayoutID,
+		&i.DepartureAt,
+		&i.ArrivalEta,
+		&i.BasePrice,
+		&i.Status,
+		&i.DriverID,
+		&i.AgentID,
+		&i.Notes,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ScheduleID,
+		&i.ServiceDate,
+		&i.ScheduleOverride,
+		&i.TrackToken,
 	)
 	return i, err
 }
@@ -296,6 +329,18 @@ func (q *Queries) GetDepartureDetail(ctx context.Context, id uuid.UUID) (GetDepa
 		&i.SeatCount,
 	)
 	return i, err
+}
+
+const getDepartureOriginAgency = `-- name: GetDepartureOriginAgency :one
+SELECT r.origin_agency_id FROM departures d JOIN routes r ON r.id = d.route_id WHERE d.id = $1
+`
+
+// Agence d'où part le car.
+func (q *Queries) GetDepartureOriginAgency(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, getDepartureOriginAgency, id)
+	var origin_agency_id uuid.UUID
+	err := row.Scan(&origin_agency_id)
+	return origin_agency_id, err
 }
 
 const getDepartureSeatMap = `-- name: GetDepartureSeatMap :many
@@ -391,7 +436,7 @@ func (q *Queries) GetDepartureSeatMap(ctx context.Context, arg GetDepartureSeatM
 }
 
 const listDepartures = `-- name: ListDepartures :many
-SELECT d.id, d.company_id, d.route_id, d.bus_id, d.layout_id, d.departure_at, d.arrival_eta, d.base_price, d.status, d.driver_id, d.agent_id, d.notes, d.created_at, d.updated_at, d.schedule_id, d.service_date, d.schedule_override, r.name AS route_name, b.plate_number, l.seat_count,
+SELECT d.id, d.company_id, d.route_id, d.bus_id, d.layout_id, d.departure_at, d.arrival_eta, d.base_price, d.status, d.driver_id, d.agent_id, d.notes, d.created_at, d.updated_at, d.schedule_id, d.service_date, d.schedule_override, d.track_token, r.name AS route_name, r.origin_agency_id, b.plate_number, l.seat_count,
        (SELECT count(*) FROM booking_seats bs WHERE bs.departure_id = d.id AND bs.status = 'sold')::int AS sold_seats,
        (SELECT count(*) FROM tickets t WHERE t.departure_id = d.id AND t.status = 'used')::int AS boarded_seats,
        COALESCE((SELECT max(n) FROM (
@@ -443,7 +488,9 @@ type ListDeparturesRow struct {
 	ScheduleID       *uuid.UUID
 	ServiceDate      *time.Time
 	ScheduleOverride bool
+	TrackToken       string
 	RouteName        string
+	OriginAgencyID   uuid.UUID
 	PlateNumber      string
 	SeatCount        int32
 	SoldSeats        int32
@@ -490,7 +537,9 @@ func (q *Queries) ListDepartures(ctx context.Context, arg ListDeparturesParams) 
 			&i.ScheduleID,
 			&i.ServiceDate,
 			&i.ScheduleOverride,
+			&i.TrackToken,
 			&i.RouteName,
+			&i.OriginAgencyID,
 			&i.PlateNumber,
 			&i.SeatCount,
 			&i.SoldSeats,
@@ -569,6 +618,36 @@ func (q *Queries) ListUpcomingDeparturesFromAgency(ctx context.Context, agencyID
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockDeparture = `-- name: LockDeparture :one
+SELECT id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override, track_token FROM departures WHERE id = $1 FOR UPDATE
+`
+
+func (q *Queries) LockDeparture(ctx context.Context, id uuid.UUID) (Departure, error) {
+	row := q.db.QueryRow(ctx, lockDeparture, id)
+	var i Departure
+	err := row.Scan(
+		&i.ID,
+		&i.CompanyID,
+		&i.RouteID,
+		&i.BusID,
+		&i.LayoutID,
+		&i.DepartureAt,
+		&i.ArrivalEta,
+		&i.BasePrice,
+		&i.Status,
+		&i.DriverID,
+		&i.AgentID,
+		&i.Notes,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ScheduleID,
+		&i.ServiceDate,
+		&i.ScheduleOverride,
+		&i.TrackToken,
+	)
+	return i, err
 }
 
 const searchDepartures = `-- name: SearchDepartures :many
@@ -717,7 +796,7 @@ func (q *Queries) SearchDepartures(ctx context.Context, arg SearchDeparturesPara
 }
 
 const setDepartureStatus = `-- name: SetDepartureStatus :one
-UPDATE departures SET status = $3 WHERE id = $1 AND company_id = $2 RETURNING id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override
+UPDATE departures SET status = $3 WHERE id = $1 AND company_id = $2 RETURNING id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override, track_token
 `
 
 type SetDepartureStatusParams struct {
@@ -747,6 +826,7 @@ func (q *Queries) SetDepartureStatus(ctx context.Context, arg SetDepartureStatus
 		&i.ScheduleID,
 		&i.ServiceDate,
 		&i.ScheduleOverride,
+		&i.TrackToken,
 	)
 	return i, err
 }
@@ -771,7 +851,7 @@ UPDATE departures SET departure_at = $1, arrival_eta = $2, base_price = $3,
                       driver_id = $4, agent_id = $5, notes = $6,
                       schedule_override = schedule_id IS NOT NULL
 WHERE id = $7 AND company_id = $8
-RETURNING id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override
+RETURNING id, company_id, route_id, bus_id, layout_id, departure_at, arrival_eta, base_price, status, driver_id, agent_id, notes, created_at, updated_at, schedule_id, service_date, schedule_override, track_token
 `
 
 type UpdateDepartureParams struct {
@@ -816,6 +896,7 @@ func (q *Queries) UpdateDeparture(ctx context.Context, arg UpdateDepartureParams
 		&i.ScheduleID,
 		&i.ServiceDate,
 		&i.ScheduleOverride,
+		&i.TrackToken,
 	)
 	return i, err
 }

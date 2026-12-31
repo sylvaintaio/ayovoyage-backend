@@ -449,7 +449,7 @@ func (h *Handler) registerAdmin(api huma.API) {
 		}) (*struct{ Body Agency }, error) {
 			p := auth.MustFromContext(ctx)
 			// Un chef d'agence ne peut modifier que sa propre agence.
-			if p.Role == auth.RoleAgencyManager && (p.AgencyID == nil || *p.AgencyID != in.ID) {
+			if !p.CanUseAgency(in.ID) {
 				return nil, huma.Error403Forbidden("Vous ne pouvez modifier que votre agence")
 			}
 			b := in.Body

@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"busvoyage/internal/access"
 	"busvoyage/internal/auth"
 	"busvoyage/internal/platform/apix"
 	"busvoyage/internal/platform/database"
@@ -135,6 +136,8 @@ type staffLoginOutput struct {
 
 type Handler struct {
 	S *Service
+	// Perms lit les droits effectifs du personnel.
+	Perms apix.PermissionLoader
 }
 
 // ---------------------------------------------------------------- Routes
@@ -291,6 +294,8 @@ type StaffProfile struct {
 	FullName  string     `json:"full_name"`
 	Phone     string     `json:"phone"`
 	Role      string     `json:"role"`
+	// Droits effectifs, pour n'afficher que les écrans utiles (l'API reste seule juge).
+	Permissions []string `json:"permissions,omitempty"`
 }
 
 type MeBody struct {
@@ -461,6 +466,13 @@ func (h *Handler) me(ctx context.Context) (*struct{ Body MeBody }, error) {
 			FullName: st.FullName, Phone: st.Phone, Role: st.Role}
 		return nil
 	})
+	if err == nil && out.Body.Staff != nil && h.Perms != nil {
+		eff := p
+		eff.Role = out.Body.Staff.Role
+		if err = h.Perms(ctx, &eff); err == nil {
+			out.Body.Staff.Permissions = access.List(eff.Perms)
+		}
+	}
 	return out, apix.Err(err)
 }
 

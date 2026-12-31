@@ -12,8 +12,65 @@ import (
 	"github.com/google/uuid"
 )
 
+const crewRatings = `-- name: CrewRatings :many
+SELECT s.id AS staff_id, s.full_name, x.role::text AS role, count(*)::int AS total, avg(x.rating)::float8 AS average,
+       count(*) FILTER (WHERE x.rating <= 2)::int AS negative
+FROM (
+    SELECT a.driver_id AS staff_id, 'driver' AS role, a.driver_rating AS rating FROM reviews a
+    WHERE a.company_id = $1 AND a.created_at >= $2 AND a.driver_id IS NOT NULL AND a.driver_rating IS NOT NULL
+    UNION ALL
+    SELECT c.controller_id, 'controller', c.controller_rating FROM reviews c
+    WHERE c.company_id = $1 AND c.created_at >= $2 AND c.controller_id IS NOT NULL AND c.controller_rating IS NOT NULL
+) x
+JOIN staff_users s ON s.id = x.staff_id
+GROUP BY s.id, s.full_name, x.role
+ORDER BY average, total DESC, s.full_name
+`
+
+type CrewRatingsParams struct {
+	CompanyID uuid.UUID
+	Since     time.Time
+}
+
+type CrewRatingsRow struct {
+	StaffID  uuid.UUID
+	FullName string
+	Role     string
+	Total    int32
+	Average  float64
+	Negative int32
+}
+
+// Notes du chauffeur et du contrôleur, par personne : les moins bien notés d'abord.
+func (q *Queries) CrewRatings(ctx context.Context, arg CrewRatingsParams) ([]CrewRatingsRow, error) {
+	rows, err := q.db.Query(ctx, crewRatings, arg.CompanyID, arg.Since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CrewRatingsRow{}
+	for rows.Next() {
+		var i CrewRatingsRow
+		if err := rows.Scan(
+			&i.StaffID,
+			&i.FullName,
+			&i.Role,
+			&i.Total,
+			&i.Average,
+			&i.Negative,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getReview = `-- name: GetReview :one
-SELECT id, company_id, booking_id, departure_id, route_id, agency_id, customer_id, rating, punctuality, comfort, staff, cleanliness, comment, display_name, city, publish_consent, status, hidden_reason, reply, replied_by, replied_at, moderated_by, moderated_at, incident_id, created_at, updated_at FROM reviews WHERE id = $1
+SELECT id, company_id, booking_id, departure_id, route_id, agency_id, customer_id, rating, punctuality, comfort, staff, cleanliness, comment, display_name, city, publish_consent, status, hidden_reason, reply, replied_by, replied_at, moderated_by, moderated_at, incident_id, created_at, updated_at, driver_id, driver_rating, controller_id, controller_rating, crew_comment FROM reviews WHERE id = $1
 `
 
 func (q *Queries) GetReview(ctx context.Context, id uuid.UUID) (Review, error) {
@@ -46,17 +103,45 @@ func (q *Queries) GetReview(ctx context.Context, id uuid.UUID) (Review, error) {
 		&i.IncidentID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DriverID,
+		&i.DriverRating,
+		&i.ControllerID,
+		&i.ControllerRating,
+		&i.CrewComment,
 	)
 	return i, err
 }
 
 const getReviewInvitation = `-- name: GetReviewInvitation :one
-SELECT ri.id, ri.company_id, ri.booking_id, ri.token_hash, ri.sent_at, ri.expires_at, ri.used_at, b.reference, b.contact_name, b.customer_id, b.departure_id, d.route_id,
+SELECT id, company_id, booking_id, token_hash, sent_at, expires_at, used_at FROM review_invitations WHERE token_hash = $1
+`
+
+func (q *Queries) GetReviewInvitation(ctx context.Context, tokenHash []byte) (ReviewInvitation, error) {
+	row := q.db.QueryRow(ctx, getReviewInvitation, tokenHash)
+	var i ReviewInvitation
+	err := row.Scan(
+		&i.ID,
+		&i.CompanyID,
+		&i.BookingID,
+		&i.TokenHash,
+		&i.SentAt,
+		&i.ExpiresAt,
+		&i.UsedAt,
+	)
+	return i, err
+}
+
+const getReviewTrip = `-- name: GetReviewTrip :one
+SELECT b.id AS booking_id, b.company_id, b.reference, b.status, b.contact_name, b.customer_id, b.departure_id, d.route_id,
+       d.driver_id, d.agent_id AS controller_id,
        COALESCE(bsp.agency_id, r.origin_agency_id)::uuid AS origin_agency_id,
-       bst.scheduled_at AS departure_at, oc.name AS origin_city, dc.name AS destination_city, co.name AS company_name,
+       bst.scheduled_at AS departure_at, alt.scheduled_at AS arrival_at,
+       oc.name AS origin_city, dc.name AS destination_city, co.name AS company_name,
+       EXISTS (SELECT 1 FROM tickets t WHERE t.booking_id = b.id AND t.status = 'used') AS boarded,
+       (d.status = 'arrived' OR EXISTS (SELECT 1 FROM departure_stop_visits v
+                                        WHERE v.departure_id = d.id AND v.seq >= b.alighting_seq))::boolean AS arrived,
        EXISTS (SELECT 1 FROM reviews rv WHERE rv.booking_id = b.id) AS reviewed
-FROM review_invitations ri
-JOIN bookings b ON b.id = ri.booking_id
+FROM bookings b
 JOIN departures d ON d.id = b.departure_id
 JOIN routes r ON r.id = d.route_id
 JOIN departure_stops bst ON bst.departure_id = b.departure_id AND bst.seq = b.boarding_seq
@@ -66,52 +151,55 @@ JOIN departure_stops alt ON alt.departure_id = b.departure_id AND alt.seq = b.al
 JOIN stop_points asp ON asp.id = alt.stop_point_id
 JOIN cities dc ON dc.id = asp.city_id
 JOIN companies co ON co.id = b.company_id
-WHERE ri.token_hash = $1
+WHERE b.id = $1
 `
 
-type GetReviewInvitationRow struct {
-	ID              uuid.UUID
-	CompanyID       uuid.UUID
+type GetReviewTripRow struct {
 	BookingID       uuid.UUID
-	TokenHash       []byte
-	SentAt          time.Time
-	ExpiresAt       time.Time
-	UsedAt          *time.Time
+	CompanyID       uuid.UUID
 	Reference       string
+	Status          string
 	ContactName     string
 	CustomerID      *uuid.UUID
 	DepartureID     uuid.UUID
 	RouteID         uuid.UUID
+	DriverID        *uuid.UUID
+	ControllerID    *uuid.UUID
 	OriginAgencyID  uuid.UUID
 	DepartureAt     time.Time
+	ArrivalAt       time.Time
 	OriginCity      string
 	DestinationCity string
 	CompanyName     string
+	Boarded         bool
+	Arrived         bool
 	Reviewed        bool
 }
 
-// origin_agency_id : agence de montée du voyageur (avis rattaché à cette agence).
-func (q *Queries) GetReviewInvitation(ctx context.Context, tokenHash []byte) (GetReviewInvitationRow, error) {
-	row := q.db.QueryRow(ctx, getReviewInvitation, tokenHash)
-	var i GetReviewInvitationRow
+// Voyage à noter. origin_agency_id : agence de montée du voyageur (avis rattaché à cette agence).
+// arrived : le car a atteint l'arrêt de descente du voyageur (ou le terminus).
+func (q *Queries) GetReviewTrip(ctx context.Context, id uuid.UUID) (GetReviewTripRow, error) {
+	row := q.db.QueryRow(ctx, getReviewTrip, id)
+	var i GetReviewTripRow
 	err := row.Scan(
-		&i.ID,
-		&i.CompanyID,
 		&i.BookingID,
-		&i.TokenHash,
-		&i.SentAt,
-		&i.ExpiresAt,
-		&i.UsedAt,
+		&i.CompanyID,
 		&i.Reference,
+		&i.Status,
 		&i.ContactName,
 		&i.CustomerID,
 		&i.DepartureID,
 		&i.RouteID,
+		&i.DriverID,
+		&i.ControllerID,
 		&i.OriginAgencyID,
 		&i.DepartureAt,
+		&i.ArrivalAt,
 		&i.OriginCity,
 		&i.DestinationCity,
 		&i.CompanyName,
+		&i.Boarded,
+		&i.Arrived,
 		&i.Reviewed,
 	)
 	return i, err
@@ -119,29 +207,36 @@ func (q *Queries) GetReviewInvitation(ctx context.Context, tokenHash []byte) (Ge
 
 const insertReview = `-- name: InsertReview :one
 INSERT INTO reviews (company_id, booking_id, departure_id, route_id, agency_id, customer_id, rating, punctuality,
-                     comfort, staff, cleanliness, comment, display_name, city, publish_consent)
+                     comfort, staff, cleanliness, comment, display_name, city, publish_consent,
+                     driver_id, driver_rating, controller_id, controller_rating, crew_comment)
 VALUES ($1, $2, $3, $4, $5, $6, $7,
         $8, $9, $10, $11, $12,
-        $13, $14, $15)
-RETURNING id, company_id, booking_id, departure_id, route_id, agency_id, customer_id, rating, punctuality, comfort, staff, cleanliness, comment, display_name, city, publish_consent, status, hidden_reason, reply, replied_by, replied_at, moderated_by, moderated_at, incident_id, created_at, updated_at
+        $13, $14, $15,
+        $16, $17, $18, $19, $20)
+RETURNING id, company_id, booking_id, departure_id, route_id, agency_id, customer_id, rating, punctuality, comfort, staff, cleanliness, comment, display_name, city, publish_consent, status, hidden_reason, reply, replied_by, replied_at, moderated_by, moderated_at, incident_id, created_at, updated_at, driver_id, driver_rating, controller_id, controller_rating, crew_comment
 `
 
 type InsertReviewParams struct {
-	CompanyID      uuid.UUID
-	BookingID      uuid.UUID
-	DepartureID    uuid.UUID
-	RouteID        uuid.UUID
-	AgencyID       uuid.UUID
-	CustomerID     *uuid.UUID
-	Rating         int16
-	Punctuality    *int16
-	Comfort        *int16
-	Staff          *int16
-	Cleanliness    *int16
-	Comment        string
-	DisplayName    string
-	City           string
-	PublishConsent bool
+	CompanyID        uuid.UUID
+	BookingID        uuid.UUID
+	DepartureID      uuid.UUID
+	RouteID          uuid.UUID
+	AgencyID         uuid.UUID
+	CustomerID       *uuid.UUID
+	Rating           int16
+	Punctuality      *int16
+	Comfort          *int16
+	Staff            *int16
+	Cleanliness      *int16
+	Comment          string
+	DisplayName      string
+	City             string
+	PublishConsent   bool
+	DriverID         *uuid.UUID
+	DriverRating     *int16
+	ControllerID     *uuid.UUID
+	ControllerRating *int16
+	CrewComment      string
 }
 
 func (q *Queries) InsertReview(ctx context.Context, arg InsertReviewParams) (Review, error) {
@@ -161,6 +256,11 @@ func (q *Queries) InsertReview(ctx context.Context, arg InsertReviewParams) (Rev
 		arg.DisplayName,
 		arg.City,
 		arg.PublishConsent,
+		arg.DriverID,
+		arg.DriverRating,
+		arg.ControllerID,
+		arg.ControllerRating,
+		arg.CrewComment,
 	)
 	var i Review
 	err := row.Scan(
@@ -190,6 +290,11 @@ func (q *Queries) InsertReview(ctx context.Context, arg InsertReviewParams) (Rev
 		&i.IncidentID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DriverID,
+		&i.DriverRating,
+		&i.ControllerID,
+		&i.ControllerRating,
+		&i.CrewComment,
 	)
 	return i, err
 }
@@ -312,6 +417,7 @@ WHERE b.status = 'confirmed'
   AND d.departure_at > now() - interval '14 days'
   AND EXISTS (SELECT 1 FROM tickets t WHERE t.booking_id = b.id AND t.status = 'used')
   AND NOT EXISTS (SELECT 1 FROM review_invitations ri WHERE ri.booking_id = b.id)
+  AND NOT EXISTS (SELECT 1 FROM reviews rv WHERE rv.booking_id = b.id)
 ORDER BY d.departure_at
 LIMIT 300
 `
@@ -363,12 +469,15 @@ func (q *Queries) ListReviewCandidates(ctx context.Context) ([]ListReviewCandida
 }
 
 const listReviews = `-- name: ListReviews :many
-SELECT rv.id, rv.company_id, rv.booking_id, rv.departure_id, rv.route_id, rv.agency_id, rv.customer_id, rv.rating, rv.punctuality, rv.comfort, rv.staff, rv.cleanliness, rv.comment, rv.display_name, rv.city, rv.publish_consent, rv.status, rv.hidden_reason, rv.reply, rv.replied_by, rv.replied_at, rv.moderated_by, rv.moderated_at, rv.incident_id, rv.created_at, rv.updated_at, b.reference, r.name AS route_name, d.departure_at, i.reference AS incident_reference
+SELECT rv.id, rv.company_id, rv.booking_id, rv.departure_id, rv.route_id, rv.agency_id, rv.customer_id, rv.rating, rv.punctuality, rv.comfort, rv.staff, rv.cleanliness, rv.comment, rv.display_name, rv.city, rv.publish_consent, rv.status, rv.hidden_reason, rv.reply, rv.replied_by, rv.replied_at, rv.moderated_by, rv.moderated_at, rv.incident_id, rv.created_at, rv.updated_at, rv.driver_id, rv.driver_rating, rv.controller_id, rv.controller_rating, rv.crew_comment, b.reference, r.name AS route_name, d.departure_at, i.reference AS incident_reference,
+       COALESCE(sd.full_name, '')::text AS driver_name, COALESCE(sc.full_name, '')::text AS controller_name
 FROM reviews rv
 JOIN bookings b ON b.id = rv.booking_id
 JOIN routes r ON r.id = rv.route_id
 JOIN departures d ON d.id = rv.departure_id
 LEFT JOIN incidents i ON i.id = rv.incident_id
+LEFT JOIN staff_users sd ON sd.id = rv.driver_id
+LEFT JOIN staff_users sc ON sc.id = rv.controller_id
 WHERE rv.company_id = $1
   AND ($2::text IS NULL OR rv.status = $2::text)
   AND ($3::int IS NULL OR rv.rating <= $3::int)
@@ -411,10 +520,17 @@ type ListReviewsRow struct {
 	IncidentID        *uuid.UUID
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
+	DriverID          *uuid.UUID
+	DriverRating      *int16
+	ControllerID      *uuid.UUID
+	ControllerRating  *int16
+	CrewComment       string
 	Reference         string
 	RouteName         string
 	DepartureAt       time.Time
 	IncidentReference *string
+	DriverName        string
+	ControllerName    string
 }
 
 func (q *Queries) ListReviews(ctx context.Context, arg ListReviewsParams) ([]ListReviewsRow, error) {
@@ -459,10 +575,17 @@ func (q *Queries) ListReviews(ctx context.Context, arg ListReviewsParams) ([]Lis
 			&i.IncidentID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.DriverID,
+			&i.DriverRating,
+			&i.ControllerID,
+			&i.ControllerRating,
+			&i.CrewComment,
 			&i.Reference,
 			&i.RouteName,
 			&i.DepartureAt,
 			&i.IncidentReference,
+			&i.DriverName,
+			&i.ControllerName,
 		); err != nil {
 			return nil, err
 		}
@@ -475,11 +598,11 @@ func (q *Queries) ListReviews(ctx context.Context, arg ListReviewsParams) ([]Lis
 }
 
 const markReviewInvitationUsed = `-- name: MarkReviewInvitationUsed :exec
-UPDATE review_invitations SET used_at = now() WHERE id = $1
+UPDATE review_invitations SET used_at = now() WHERE booking_id = $1 AND used_at IS NULL
 `
 
-func (q *Queries) MarkReviewInvitationUsed(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, markReviewInvitationUsed, id)
+func (q *Queries) MarkReviewInvitationUsed(ctx context.Context, bookingID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, markReviewInvitationUsed, bookingID)
 	return err
 }
 
@@ -490,7 +613,7 @@ UPDATE reviews SET
     replied_by = CASE WHEN $4::text <> '' AND $4::text <> reply THEN $3 ELSE replied_by END,
     replied_at = CASE WHEN $4::text <> '' AND $4::text <> reply THEN now() ELSE replied_at END
 WHERE id = $5 AND company_id = $6
-RETURNING id, company_id, booking_id, departure_id, route_id, agency_id, customer_id, rating, punctuality, comfort, staff, cleanliness, comment, display_name, city, publish_consent, status, hidden_reason, reply, replied_by, replied_at, moderated_by, moderated_at, incident_id, created_at, updated_at
+RETURNING id, company_id, booking_id, departure_id, route_id, agency_id, customer_id, rating, punctuality, comfort, staff, cleanliness, comment, display_name, city, publish_consent, status, hidden_reason, reply, replied_by, replied_at, moderated_by, moderated_at, incident_id, created_at, updated_at, driver_id, driver_rating, controller_id, controller_rating, crew_comment
 `
 
 type ModerateReviewParams struct {
@@ -539,6 +662,11 @@ func (q *Queries) ModerateReview(ctx context.Context, arg ModerateReviewParams) 
 		&i.IncidentID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DriverID,
+		&i.DriverRating,
+		&i.ControllerID,
+		&i.ControllerRating,
+		&i.CrewComment,
 	)
 	return i, err
 }
@@ -578,7 +706,7 @@ SELECT count(*)::int AS total,
        count(*) FILTER (WHERE reply <> '')::int AS replied,
        coalesce(avg(punctuality), 0)::float8 AS punctuality,
        coalesce(avg(comfort), 0)::float8 AS comfort,
-       coalesce(avg(staff), 0)::float8 AS staff,
+       coalesce(avg(coalesce(staff, (driver_rating + controller_rating) / 2.0, driver_rating, controller_rating)), 0)::float8 AS staff,
        coalesce(avg(cleanliness), 0)::float8 AS cleanliness
 FROM reviews
 WHERE company_id = $1 AND created_at >= $2

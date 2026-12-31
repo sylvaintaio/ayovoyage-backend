@@ -288,6 +288,7 @@ type Departure struct {
 	ScheduleID       *uuid.UUID
 	ServiceDate      *time.Time
 	ScheduleOverride bool
+	TrackToken       string
 }
 
 type DepartureBlockedSeat struct {
@@ -700,6 +701,7 @@ type Payment struct {
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 	ParcelID          *uuid.UUID
+	CheckedAt         *time.Time
 }
 
 type PaymentEvent struct {
@@ -822,35 +824,41 @@ type Refund struct {
 	ProcessMethod     *string
 	ProcessedAgencyID *uuid.UUID
 	ProcessedBy       *uuid.UUID
+	Duplicate         bool
 }
 
 type Review struct {
-	ID             uuid.UUID
-	CompanyID      uuid.UUID
-	BookingID      uuid.UUID
-	DepartureID    uuid.UUID
-	RouteID        uuid.UUID
-	AgencyID       uuid.UUID
-	CustomerID     *uuid.UUID
-	Rating         int16
-	Punctuality    *int16
-	Comfort        *int16
-	Staff          *int16
-	Cleanliness    *int16
-	Comment        string
-	DisplayName    string
-	City           string
-	PublishConsent bool
-	Status         string
-	HiddenReason   string
-	Reply          string
-	RepliedBy      *uuid.UUID
-	RepliedAt      *time.Time
-	ModeratedBy    *uuid.UUID
-	ModeratedAt    *time.Time
-	IncidentID     *uuid.UUID
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID               uuid.UUID
+	CompanyID        uuid.UUID
+	BookingID        uuid.UUID
+	DepartureID      uuid.UUID
+	RouteID          uuid.UUID
+	AgencyID         uuid.UUID
+	CustomerID       *uuid.UUID
+	Rating           int16
+	Punctuality      *int16
+	Comfort          *int16
+	Staff            *int16
+	Cleanliness      *int16
+	Comment          string
+	DisplayName      string
+	City             string
+	PublishConsent   bool
+	Status           string
+	HiddenReason     string
+	Reply            string
+	RepliedBy        *uuid.UUID
+	RepliedAt        *time.Time
+	ModeratedBy      *uuid.UUID
+	ModeratedAt      *time.Time
+	IncidentID       *uuid.UUID
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	DriverID         *uuid.UUID
+	DriverRating     *int16
+	ControllerID     *uuid.UUID
+	ControllerRating *int16
+	CrewComment      string
 }
 
 type ReviewInvitation struct {
@@ -861,6 +869,15 @@ type ReviewInvitation struct {
 	SentAt    time.Time
 	ExpiresAt time.Time
 	UsedAt    *time.Time
+}
+
+type RolePermission struct {
+	CompanyID  uuid.UUID
+	Role       string
+	Permission string
+	Allowed    bool
+	UpdatedBy  *uuid.UUID
+	UpdatedAt  time.Time
 }
 
 type Route struct {
@@ -945,6 +962,15 @@ type SeatLayoutCell struct {
 	CategoryID     *uuid.UUID
 	ExtraSurcharge int64
 	Attributes     []string
+}
+
+type StaffPermission struct {
+	CompanyID  uuid.UUID
+	StaffID    uuid.UUID
+	Permission string
+	Allowed    bool
+	UpdatedBy  *uuid.UUID
+	UpdatedAt  time.Time
 }
 
 type StaffRecoveryCode struct {

@@ -61,6 +61,11 @@ type Device struct {
 	CreatedAt  time.Time  `json:"created_at"`
 }
 
+// inScope : membre du personnel visible par p (son agence, ou toutes avec le droit correspondant).
+func inScope(p auth.Principal, s store.StaffUser) bool {
+	return p.Can(auth.PermAllAgencies) || (s.AgencyID != nil && p.CanUseAgency(*s.AgencyID))
+}
+
 func toDevice(d store.Device) Device {
 	return Device{ID: d.ID, StaffID: d.StaffID, Name: d.Name, Platform: d.Platform, IsActive: d.IsActive,
 		LastSeenAt: d.LastSeenAt, CreatedAt: d.CreatedAt}
@@ -150,7 +155,7 @@ func (h *Handler) Register(api huma.API) {
 				rows, err := q.ListStaff(ctx, p.CompanyID)
 				for _, s := range rows {
 					// Un chef d'agence ne voit que son équipe.
-					if p.Role == auth.RoleAgencyManager && (s.AgencyID == nil || p.AgencyID == nil || *s.AgencyID != *p.AgencyID) {
+					if !inScope(p, s) {
 						continue
 					}
 					out.Body = append(out.Body, toStaff(s))
@@ -230,6 +235,11 @@ func (h *Handler) Register(api huma.API) {
 				if err != nil {
 					return err
 				}
+				if s.Role != before.Role { // nouveau rôle : les exceptions de l'ancien ne le suivent pas
+					if err := q.DeleteStaffPermissions(ctx, store.DeleteStaffPermissionsParams{CompanyID: p.CompanyID, StaffID: s.ID}); err != nil {
+						return err
+					}
+				}
 				if !s.IsActive || s.Role != before.Role {
 					if err := q.RevokeSubjectRefreshTokens(ctx, store.RevokeSubjectRefreshTokensParams{SubjectType: "staff", SubjectID: s.ID}); err != nil {
 						return err
@@ -276,8 +286,19 @@ func (h *Handler) Register(api huma.API) {
 			p := auth.MustFromContext(ctx)
 			out := &struct{ Body []Device }{Body: []Device{}}
 			err := h.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
+				staff, err := q.ListStaff(ctx, p.CompanyID)
+				if err != nil {
+					return err
+				}
+				mine := map[uuid.UUID]bool{}
+				for _, s := range staff {
+					mine[s.ID] = inScope(p, s)
+				}
 				rows, err := q.ListDevices(ctx, p.CompanyID)
 				for _, d := range rows {
+					if !mine[d.StaffID] {
+						continue
+					}
 					out.Body = append(out.Body, toDevice(d))
 				}
 				return err
@@ -304,8 +325,12 @@ func (h *Handler) Register(api huma.API) {
 				Body   Device
 			}{Status: http.StatusCreated}
 			err := h.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
-				if _, err := q.GetStaff(ctx, in.Body.StaffID); err != nil {
+				st, err := q.GetStaff(ctx, in.Body.StaffID)
+				if err != nil {
 					return huma.Error422UnprocessableEntity("Agent inconnu")
+				}
+				if !inScope(p, st) {
+					return huma.Error403Forbidden("Cet agent n'est pas rattaché à votre agence")
 				}
 				d, err := q.CreateDevice(ctx, store.CreateDeviceParams{CompanyID: p.CompanyID, StaffID: in.Body.StaffID,
 					Name: in.Body.Name, Platform: in.Body.Platform})
@@ -330,6 +355,17 @@ func (h *Handler) Register(api huma.API) {
 			p := auth.MustFromContext(ctx)
 			out := &struct{ Body Device }{}
 			err := h.DB.Tx(ctx, p.Tenant(), func(_ pgx.Tx, q *store.Queries) error {
+				cur, err := q.GetDevice(ctx, in.ID)
+				if err != nil {
+					return apix.NotFound("Terminal")
+				}
+				st, err := q.GetStaff(ctx, cur.StaffID)
+				if err != nil {
+					return apix.NotFound("Terminal")
+				}
+				if !inScope(p, st) {
+					return huma.Error403Forbidden("Ce terminal appartient à un agent d'une autre agence")
+				}
 				d, err := q.SetDeviceActive(ctx, store.SetDeviceActiveParams{ID: in.ID, CompanyID: p.CompanyID, IsActive: in.Body.IsActive})
 				if err != nil {
 					return err

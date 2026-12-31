@@ -159,6 +159,11 @@ func (h *Handler) registerStopJournal(api huma.API) {
 						}
 						visit := toVisit(v)
 						res.Result, res.Visit = "recorded", &visit
+						if e.Seq == nil && h.Queue != nil {
+							if err := h.Queue.InsertTx(ctx, tx, jobs.UnplannedStopArgs{DepartureID: d.ID, VisitID: v.ID}); err != nil {
+								return err
+							}
+						}
 						if e.Seq != nil && *e.Seq == last {
 							nextStatus = "arrived"
 						}

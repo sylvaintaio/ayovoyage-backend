@@ -24,6 +24,32 @@ type TripProgress struct {
 	Visits          []StopVisitView `json:"visits" doc:"Arrêts déclarés par le contrôleur, heures réelles (arrêts imprévus : motif)"`
 	DelayMinutes    int             `json:"delay_minutes" doc:"Retard constaté au dernier départ d'arrêt (0 : à l'heure ou pas encore parti)"`
 	UpdatedAt       time.Time       `json:"updated_at"`
+	ShareURL        string          `json:"share_url" doc:"Lien de suivi sans compte, à partager avec ses proches"`
+}
+
+// PublicTrip : avancement d'un car pour toute personne qui a le lien. Aucun nom, aucune remarque libre, aucune position GPS.
+type PublicTrip struct {
+	CompanyName     string          `json:"company_name"`
+	Origin          string          `json:"origin_city"`
+	Destination     string          `json:"destination_city"`
+	DepartureAt     time.Time       `json:"departure_at"`
+	DepartureStatus string          `json:"departure_status"`
+	Stops           []DepartureStop `json:"stops"`
+	Visits          []StopVisitView `json:"visits" doc:"Arrêts déclarés par le contrôleur (heures et motif seulement)"`
+	DelayMinutes    int             `json:"delay_minutes"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+}
+
+// TrackURL : page publique de suivi d'un départ.
+func (h *Handler) TrackURL(d store.Departure) string { return h.WebURL + "/suivi/" + d.TrackToken }
+
+// trackExpired : le lien s'éteint 24 h après l'arrivée prévue (72 h si le car n'est toujours pas déclaré arrivé).
+func trackExpired(d store.Departure, now time.Time) bool {
+	limit := 24 * time.Hour
+	if d.Status == "departed" {
+		limit = 72 * time.Hour
+	}
+	return now.After(d.ArrivalEta.Add(limit))
 }
 
 // delayOf : retard au dernier arrêt quitté (heure réelle − heure prévue − pause).
@@ -48,6 +74,49 @@ func delayOf(stops []DepartureStop, visits []StopVisitView) int {
 }
 
 func (h *Handler) registerTracking(api huma.API) {
+	huma.Register(api, apix.WithDescription(apix.Op("get-public-trip", http.MethodGet, "/v1/public/trips/{token}", tagPublic,
+		"Suivi d'un car par lien partagé (sans compte)", apix.Public),
+		"Le jeton vient de `share_url` (voyageur) ou `track_url` (personnel). Ne renvoie que l'avancement du car : aucun nom de "+
+			"voyageur ou d'employé, aucune remarque, aucune position. Le lien expire 24 h après l'arrivée prévue (410)."),
+		func(ctx context.Context, in *struct {
+			Token string `path:"token" minLength:"32" maxLength:"32"`
+		}) (*struct{ Body PublicTrip }, error) {
+			out := &struct{ Body PublicTrip }{}
+			err := h.DB.Tx(ctx, database.System(), func(_ pgx.Tx, q *store.Queries) error {
+				d, err := q.GetDepartureByTrackToken(ctx, in.Token)
+				if database.IsNotFound(err) {
+					return apix.NotFound("Voyage")
+				}
+				if err != nil {
+					return err
+				}
+				if trackExpired(d, time.Now()) {
+					return huma.Error410Gone("Ce voyage est terminé : le lien de suivi n'est plus actif")
+				}
+				info, err := q.GetDepartureDetail(ctx, d.ID)
+				if err != nil {
+					return err
+				}
+				out.Body = PublicTrip{CompanyName: info.CompanyName, Origin: info.OriginCity, Destination: info.DestinationCity,
+					DepartureAt: d.DepartureAt, DepartureStatus: d.Status, UpdatedAt: time.Now()}
+				if out.Body.Stops, err = LoadStops(ctx, q, d.ID); err != nil {
+					return err
+				}
+				visits, err := LoadVisits(ctx, q, d.ID)
+				if err != nil {
+					return err
+				}
+				out.Body.DelayMinutes = delayOf(out.Body.Stops, visits)
+				out.Body.Visits = make([]StopVisitView, 0, len(visits))
+				for _, v := range visits {
+					out.Body.Visits = append(out.Body.Visits, StopVisitView{ID: v.ID, Seq: v.Seq, Reason: v.Reason,
+						ArrivedAt: v.ArrivedAt, DepartedAt: v.DepartedAt})
+				}
+				return nil
+			})
+			return out, apix.Err(err)
+		})
+
 	huma.Register(api, apix.WithDescription(apix.Op("get-my-booking-trip", http.MethodGet, "/v1/bookings/{id}/trip", tagPublic,
 		"Suivi du voyage (arrêts et retards)", apix.Customer),
 		"Arrêts du départ avec heures prévues, et arrêts réellement effectués déclarés par le contrôleur "+
@@ -66,7 +135,8 @@ func (h *Handler) registerTracking(api huma.API) {
 				if err != nil {
 					return err
 				}
-				out.Body = TripProgress{DepartureStatus: d.Status, BoardingSeq: b.BoardingSeq, AlightingSeq: b.AlightingSeq, UpdatedAt: time.Now()}
+				out.Body = TripProgress{DepartureStatus: d.Status, BoardingSeq: b.BoardingSeq, AlightingSeq: b.AlightingSeq, UpdatedAt: time.Now(),
+					ShareURL: h.TrackURL(d)}
 				if out.Body.Stops, err = LoadStops(ctx, q, d.ID); err != nil {
 					return err
 				}

@@ -340,6 +340,59 @@ func (q *Queries) ListPushDevicesForStaff(ctx context.Context, staffID *uuid.UUI
 	return items, nil
 }
 
+const listTravellersOnTrip = `-- name: ListTravellersOnTrip :many
+SELECT b.id AS booking_id, b.customer_id, b.boarding_seq, b.alighting_seq,
+       bool_or(t.status = 'used')::boolean AS aboard
+FROM bookings b
+JOIN tickets t ON t.booking_id = b.id AND t.status IN ('valid', 'used')
+WHERE b.departure_id = $1 AND b.status = 'confirmed' AND b.customer_id IS NOT NULL
+  AND b.alighting_seq > $2
+GROUP BY b.id
+HAVING bool_or(t.status = 'used') OR b.boarding_seq > $2
+ORDER BY b.id
+`
+
+type ListTravellersOnTripParams struct {
+	DepartureID uuid.UUID
+	AfterSeq    int32
+}
+
+type ListTravellersOnTripRow struct {
+	BookingID    uuid.UUID
+	CustomerID   *uuid.UUID
+	BoardingSeq  int32
+	AlightingSeq int32
+	Aboard       bool
+}
+
+// Voyageurs avec un compte encore concernés par le trajet après l'arrêt after_seq : à bord et pas encore
+// descendus, ou qui attendent plus loin.
+func (q *Queries) ListTravellersOnTrip(ctx context.Context, arg ListTravellersOnTripParams) ([]ListTravellersOnTripRow, error) {
+	rows, err := q.db.Query(ctx, listTravellersOnTrip, arg.DepartureID, arg.AfterSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTravellersOnTripRow{}
+	for rows.Next() {
+		var i ListTravellersOnTripRow
+		if err := rows.Scan(
+			&i.BookingID,
+			&i.CustomerID,
+			&i.BoardingSeq,
+			&i.AlightingSeq,
+			&i.Aboard,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWaitingTravellers = `-- name: ListWaitingTravellers :many
 SELECT DISTINCT ON (b.id) b.id AS booking_id, b.customer_id, b.reference, b.boarding_seq
 FROM bookings b

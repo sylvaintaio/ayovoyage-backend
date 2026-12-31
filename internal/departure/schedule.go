@@ -33,6 +33,7 @@ type Schedule struct {
 	ID              uuid.UUID         `json:"id"`
 	RouteID         uuid.UUID         `json:"route_id"`
 	RouteName       string            `json:"route_name"`
+	OriginAgency    *uuid.UUID        `json:"origin_agency_id,omitempty" doc:"Agence d'où part le car (périmètre d'un chef d'agence)"`
 	BusID           uuid.UUID         `json:"bus_id"`
 	PlateNumber     string            `json:"plate_number"`
 	Time            string            `json:"time" doc:"Heure de départ (HH:MM, heure du Bénin)"`
@@ -106,8 +107,8 @@ func atBenin(day time.Time, hhmm string) time.Time {
 	return time.Date(day.Year(), day.Month(), day.Day(), h, m, 0, 0, beninTZ)
 }
 
-func toSchedule(s store.DepartureSchedule, routeName, plate string, upcoming int32, next time.Time) Schedule {
-	out := Schedule{ID: s.ID, RouteID: s.RouteID, RouteName: routeName, BusID: s.BusID, PlateNumber: plate, Time: s.DepartureTime,
+func toSchedule(s store.DepartureSchedule, routeName string, origin uuid.UUID, plate string, upcoming int32, next time.Time) Schedule {
+	out := Schedule{ID: s.ID, RouteID: s.RouteID, RouteName: routeName, OriginAgency: &origin, BusID: s.BusID, PlateNumber: plate, Time: s.DepartureTime,
 		Weekdays: []int{}, BasePrice: s.BasePrice, DriverID: s.DriverID, AgentID: s.AgentID, Crew: []CrewMemberInput{},
 		Notes: s.Notes, StartsOn: s.StartsOn.Format(time.DateOnly), Active: s.Active, Issues: []ScheduleIssue{}, UpcomingCount: upcoming}
 	for _, d := range s.Weekdays {
@@ -391,7 +392,7 @@ func (h *Handler) loadSchedule(ctx context.Context, q *store.Queries, companyID,
 			s := toSchedule(store.DepartureSchedule{ID: r.ID, CompanyID: r.CompanyID, RouteID: r.RouteID, BusID: r.BusID,
 				DepartureTime: r.DepartureTime, Weekdays: r.Weekdays, BasePrice: r.BasePrice, DriverID: r.DriverID, AgentID: r.AgentID,
 				Crew: r.Crew, Notes: r.Notes, StartsOn: r.StartsOn, EndsOn: r.EndsOn, Active: r.Active, Issues: r.Issues},
-				r.RouteName, r.PlateNumber, r.UpcomingCount, r.NextDepartureAt)
+				r.RouteName, r.OriginAgencyID, r.PlateNumber, r.UpcomingCount, r.NextDepartureAt)
 			return &s, nil
 		}
 	}
@@ -415,6 +416,14 @@ func (h *Handler) scheduleTx(ctx context.Context, p auth.Principal, dryRun bool,
 	return err
 }
 
+func (h *Handler) requireRoute(ctx context.Context, q *store.Queries, p auth.Principal, routeID uuid.UUID) error {
+	r, err := q.GetRoute(ctx, store.GetRouteParams{ID: routeID, CompanyID: p.CompanyID})
+	if err != nil {
+		return err
+	}
+	return requireOrigin(p, r.OriginAgencyID)
+}
+
 func (h *Handler) registerSchedules(api huma.API) {
 	planners := []string{auth.RoleCompanyAdmin, auth.RoleAgencyManager}
 	const tag = "Horaires"
@@ -430,7 +439,7 @@ func (h *Handler) registerSchedules(api huma.API) {
 					out.Body = append(out.Body, toSchedule(store.DepartureSchedule{ID: r.ID, CompanyID: r.CompanyID, RouteID: r.RouteID,
 						BusID: r.BusID, DepartureTime: r.DepartureTime, Weekdays: r.Weekdays, BasePrice: r.BasePrice, DriverID: r.DriverID,
 						AgentID: r.AgentID, Crew: r.Crew, Notes: r.Notes, StartsOn: r.StartsOn, EndsOn: r.EndsOn, Active: r.Active,
-						Issues: r.Issues}, r.RouteName, r.PlateNumber, r.UpcomingCount, r.NextDepartureAt))
+						Issues: r.Issues}, r.RouteName, r.OriginAgencyID, r.PlateNumber, r.UpcomingCount, r.NextDepartureAt))
 				}
 				return err
 			})
@@ -510,6 +519,9 @@ func (h *Handler) registerSchedules(api huma.API) {
 				if err != nil {
 					return err
 				}
+				if err := requireOrigin(p, sp.route.OriginAgencyID); err != nil {
+					return err
+				}
 				// Tarif égal à celui de la ligne : on suit la ligne (un changement de tarif s'appliquera aux nouveaux départs).
 				if sp.price == sp.route.BasePrice {
 					sp.price = 0
@@ -564,6 +576,9 @@ func (h *Handler) registerSchedules(api huma.API) {
 				if err != nil {
 					return err
 				}
+				if err := h.requireRoute(ctx, q, p, before.RouteID); err != nil {
+					return err
+				}
 				sp, err := checkSchedule(ctx, q, p.CompanyID, before.RouteID, b, now)
 				if err != nil {
 					return err
@@ -611,6 +626,9 @@ func (h *Handler) registerSchedules(api huma.API) {
 					return apix.NotFound("Horaire")
 				}
 				if err != nil {
+					return err
+				}
+				if err := h.requireRoute(ctx, q, p, s.RouteID); err != nil {
 					return err
 				}
 				if out.Body.Removed, out.Body.Kept, err = withdraw(ctx, tx, q, s.ID, p.CompanyID, time.Now()); err != nil {

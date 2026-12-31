@@ -550,6 +550,10 @@ func (w *ReviewInvitationsWorker) Work(ctx context.Context, _ *river.Job[jobs.Se
 				continue // déjà invitée entre-temps
 			}
 			link := fmt.Sprintf("%s/avis/%s", n.WebURL, token)
+			n.inboxQuiet(ctx, q, Note{CustomerID: r.CustomerID, Kind: "review_request", Title: "Comment s'est passé votre voyage ?",
+				Body: fmt.Sprintf("Notez votre voyage %s → %s : le car, le chauffeur, le contrôleur.", r.OriginCity, r.DestinationCity),
+				Link: "/reservations/" + r.ID.String(), Data: map[string]string{"booking_id": r.ID.String()},
+				DedupKey: "review:" + r.ID.String()})
 			trip := r.OriginCity + " → " + r.DestinationCity
 			companyID := r.CompanyID
 			if r.ContactEmail != nil && *r.ContactEmail != "" {

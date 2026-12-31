@@ -2,6 +2,7 @@ package boarding
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 
@@ -16,13 +17,23 @@ import (
 	"busvoyage/internal/store"
 )
 
+func offlineOnly(sales []booking.OnboardSaleInput) bool {
+	for _, s := range sales {
+		if !s.Offline {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) registerOnboardSales(api huma.API) {
 	huma.Register(api, apix.WithDescription(apix.Op("record-onboard-sales", http.MethodPost, "/v1/agent/departures/{id}/sales", tagAgent,
 		"Vente à bord : en direct ou envoi des ventes faites sans réseau", apix.Staff, fieldRoles...),
-		"Réservé au contrôleur du départ (et à l'administrateur), depuis un terminal enregistré. Prix fixe du trajet "+
+		"Réservé au contrôleur du départ qui a le droit `onboard.sell` (et à l'administrateur), depuis un terminal enregistré. Prix fixe du trajet "+
 			"(sans remise), espèces encaissées par le contrôleur, billets émis et embarqués aussitôt. `client_sale_id` rend "+
 			"l'envoi idempotent. Sans réseau (`offline`), seules les places du quota sont vendues ; si l'une a été prise "+
-			"entre-temps, une autre place libre est attribuée, sinon la vente est enregistrée en anomalie (`issue`)."),
+			"entre-temps, une autre place libre est attribuée ; sinon, ou si la vente arrive trop tard, elle est enregistrée en "+
+			"anomalie (`issue`) : une vente encaissée sans réseau n'est jamais refusée."),
 		func(ctx context.Context, in *struct {
 			ID       uuid.UUID `path:"id"`
 			DeviceID string    `header:"X-Device-ID" required:"true"`
@@ -43,14 +54,43 @@ func (h *Handler) registerOnboardSales(api huma.API) {
 					return err
 				}
 				d, acc, err := h.loadDeparture(ctx, q, p, in.ID, false)
+				refusal := ""
+				if offlineOnly(sales) && (p.Role == auth.RoleBoardingAgent || p.Role == auth.RoleCompanyAdmin) {
+					// Argent déjà encaissé : l'envoi tardif (plusieurs jours après, contrôleur remplacé) est accepté.
+					var se huma.StatusError
+					if errors.As(err, &se) && se.GetStatus() == http.StatusNotFound {
+						if d, err = q.GetDeparture(ctx, in.ID); err != nil || d.CompanyID != p.CompanyID {
+							return apix.NotFound("Départ")
+						}
+						acc.controller = d.AgentID != nil && *d.AgentID == p.ID
+					}
+					if err == nil && !acc.controller && p.Role != auth.RoleCompanyAdmin {
+						refusal = "Vente faite sans réseau par un agent qui n'est plus le contrôleur du départ, à régulariser"
+					}
+				}
 				if err != nil {
 					return err
 				}
-				if !acc.controller && p.Role != auth.RoleCompanyAdmin {
+				if refusal == "" && !acc.controller && p.Role != auth.RoleCompanyAdmin {
 					return huma.Error403Forbidden("Seul le contrôleur du départ vend à bord")
 				}
+				if refusal == "" && !p.Can(auth.PermOnboardSell) {
+					if !offlineOnly(sales) {
+						return huma.Error403Forbidden("Vous n'avez pas le droit de vendre à bord")
+					}
+					refusal = "Vente faite sans réseau par un agent qui n'a pas le droit de vendre à bord, à régulariser"
+				}
+				seller := booking.OnboardSeller{Principal: p, DeviceID: dev}
 				for _, s := range sales {
-					r, err := h.Bookings.SellOnboard(ctx, tx, q, booking.OnboardSeller{Principal: p, DeviceID: dev}, d, s)
+					if s.Offline {
+						r, err := h.Bookings.SyncOfflineSale(ctx, tx, q, seller, d, s, refusal)
+						if err != nil {
+							return err
+						}
+						out.Body = append(out.Body, r)
+						continue
+					}
+					r, err := h.Bookings.SellOnboard(ctx, tx, q, seller, d, s)
 					if err != nil {
 						// Une vente en direct refusée (plus de place, trajet invalide) : l'erreur est renvoyée telle quelle.
 						return err

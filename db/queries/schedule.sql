@@ -18,7 +18,7 @@ SELECT * FROM departure_schedules WHERE id = @id AND company_id = @company_id FO
 
 -- name: ListSchedules :many
 -- Horaires de la compagnie, avec la ligne, le bus et le nombre de départs à venir déjà créés.
-SELECT s.*, r.name AS route_name, b.plate_number,
+SELECT s.*, r.name AS route_name, r.origin_agency_id, b.plate_number,
        (SELECT count(*) FROM departures d
         WHERE d.schedule_id = s.id AND d.departure_at > now() AND d.status <> 'cancelled')::int AS upcoming_count,
        -- Aucun départ à venir : 1970-01-01 (epoch).

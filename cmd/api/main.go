@@ -22,10 +22,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
+	"busvoyage/internal/access"
 	"busvoyage/internal/admin"
 	"busvoyage/internal/auth"
 	"busvoyage/internal/boarding"
@@ -107,6 +109,7 @@ func run(ctx context.Context, cmd string) error {
 // app regroupe les dépendances et modules HTTP.
 type app struct {
 	handler http.Handler
+	api     huma.API
 	river   *river.Client[pgx.Tx]
 }
 
@@ -127,6 +130,7 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 	if err != nil {
 		return nil, nil, err
 	}
+	perms := &access.Handler{DB: db}
 	issuer := auth.NewTokenIssuer(cfg.JWTSecret, cfg.AccessTokenTTL)
 	queue := &jobs.Queue{}
 	mailer := &invoice.Mailer{DB: db} // notificateur branché plus bas
@@ -134,7 +138,7 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 	tickets := &ticket.Service{DB: db, Signer: signer}
 	bookings := &booking.Service{DB: db, Cfg: cfg, Tickets: tickets, Queue: queue}
 	parcels := &parcel.Service{DB: db, Cfg: cfg, SMS: sms, Email: email}
-	departures := &departure.Handler{DB: db, Bookings: bookings, Queue: queue, Parcels: parcels}
+	departures := &departure.Handler{DB: db, Bookings: bookings, Queue: queue, Parcels: parcels, WebURL: cfg.PublicWebURL}
 
 	providers := map[string]payment.Provider{}
 	for _, name := range cfg.PaymentProviders {
@@ -148,7 +152,10 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 		}
 	}
 
-	handler, api := server.New(cfg, issuer, func() error {
+	payments := &payment.Service{DB: db, Cfg: cfg, Bookings: bookings, Providers: providers}
+	bookings.SyncPayments = payments.SyncBooking
+
+	handler, api := server.New(cfg, issuer, perms.Load, func() error {
 		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if db == nil {
@@ -156,12 +163,13 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 		}
 		return db.Pool.Ping(c)
 	},
-		&identity.Handler{S: &identity.Service{DB: db, Cfg: cfg, Tokens: issuer, SMS: sms, Email: email, Queue: queue}},
+		&identity.Handler{S: &identity.Service{DB: db, Cfg: cfg, Tokens: issuer, SMS: sms, Email: email, Queue: queue}, Perms: perms.Load},
+		perms,
 		&network.Handler{DB: db},
 		&fleet.Handler{DB: db},
 		departures,
 		bookings,
-		&payment.Service{DB: db, Cfg: cfg, Bookings: bookings, Providers: providers},
+		payments,
 		tickets,
 		&boarding.Handler{DB: db, Signer: signer, Queue: queue, Departures: departures, Bookings: bookings},
 		&loyalty.Handler{DB: db, Cfg: cfg},
@@ -182,7 +190,7 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 		return y31, y30, err
 	}
 	if db == nil {
-		return &app{handler: handler}, export, nil
+		return &app{handler: handler, api: api}, export, nil
 	}
 
 	pushSender, err := push.NewFromFile(context.Background(), cfg.FirebaseCredentialsFile)
@@ -202,12 +210,14 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 	river.AddWorker(workers, &loyalty.EarnWorker{DB: db})
 	river.AddWorker(workers, &loyalty.ExpireWorker{DB: db})
 	river.AddWorker(workers, &booking.ExpireWorker{DB: db, Queue: queue})
+	river.AddWorker(workers, &payment.ReconcileWorker{S: payments})
 	river.AddWorker(workers, &invoice.EmailWorker{M: mailer})
 	river.AddWorker(workers, &notify.PayLaterWorker{N: notifier})
 	river.AddWorker(workers, &notify.PayLaterRemindersWorker{N: notifier})
 	river.AddWorker(workers, &notify.ReviewInvitationsWorker{N: notifier})
 	river.AddWorker(workers, &notify.SendPushWorker{N: notifier})
 	river.AddWorker(workers, &notify.DepartureProgressWorker{N: notifier})
+	river.AddWorker(workers, &notify.UnplannedStopWorker{N: notifier})
 	river.AddWorker(workers, &notify.CrewAssignedWorker{N: notifier})
 	river.AddWorker(workers, &departure.GenerateSchedulesWorker{DB: db})
 
@@ -225,6 +235,10 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 			// Rappels « la veille » : toutes les heures (envoi entre 7 h et 21 h seulement).
 			river.NewPeriodicJob(river.PeriodicInterval(time.Hour),
 				func() (river.JobArgs, *river.InsertOpts) { return jobs.SendRemindersArgs{}, nil },
+				&river.PeriodicJobOpts{RunOnStart: true}),
+			// Paiements en ligne : rattrapage si la notification du fournisseur s'est perdue.
+			river.NewPeriodicJob(river.PeriodicInterval(time.Minute),
+				func() (river.JobArgs, *river.InsertOpts) { return jobs.ReconcilePaymentsArgs{}, nil },
 				&river.PeriodicJobOpts{RunOnStart: true}),
 			// Avis : invitations environ 2 h après l'arrivée.
 			river.NewPeriodicJob(river.PeriodicInterval(time.Hour),
@@ -256,7 +270,7 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 		return nil, nil, err
 	}
 	queue.SetClient(rc)
-	return &app{handler: handler, river: rc}, export, nil
+	return &app{handler: handler, api: api, river: rc}, export, nil
 }
 
 func serve(ctx context.Context, cfg config.Config) error {
