@@ -145,7 +145,7 @@ UPDATE departure_stop_visits SET departed_at = GREATEST($1, arrived_at),
                                              WHEN note = '' THEN $5::text
                                              ELSE note || ' — ' || $5::text END
 WHERE id = $6 AND departed_at IS NULL
-RETURNING id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at
+RETURNING id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at, planned_departure_at
 `
 
 type DepartStopVisitParams struct {
@@ -188,6 +188,7 @@ func (q *Queries) DepartStopVisit(ctx context.Context, arg DepartStopVisitParams
 		&i.DepartureClientID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PlannedDepartureAt,
 	)
 	return i, err
 }
@@ -300,7 +301,7 @@ func (q *Queries) GetStopPointByAgency(ctx context.Context, agencyID *uuid.UUID)
 }
 
 const getStopVisitByClientID = `-- name: GetStopVisitByClientID :one
-SELECT id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at FROM departure_stop_visits WHERE device_id = $1 AND client_id = $2
+SELECT id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at, planned_departure_at FROM departure_stop_visits WHERE device_id = $1 AND client_id = $2
 `
 
 type GetStopVisitByClientIDParams struct {
@@ -332,12 +333,13 @@ func (q *Queries) GetStopVisitByClientID(ctx context.Context, arg GetStopVisitBy
 		&i.DepartureClientID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PlannedDepartureAt,
 	)
 	return i, err
 }
 
 const getStopVisitByDepartureClientID = `-- name: GetStopVisitByDepartureClientID :one
-SELECT id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at FROM departure_stop_visits WHERE device_id = $1 AND departure_client_id = $2
+SELECT id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at, planned_departure_at FROM departure_stop_visits WHERE device_id = $1 AND departure_client_id = $2
 `
 
 type GetStopVisitByDepartureClientIDParams struct {
@@ -369,6 +371,7 @@ func (q *Queries) GetStopVisitByDepartureClientID(ctx context.Context, arg GetSt
 		&i.DepartureClientID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PlannedDepartureAt,
 	)
 	return i, err
 }
@@ -453,7 +456,7 @@ INSERT INTO departure_stop_visits (company_id, departure_id, seq, reason, note, 
                                    arrival_accuracy, location_mocked, recorded_by, device_id, client_id)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
         $9, $10, $11, $12, $13)
-RETURNING id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at
+RETURNING id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at, planned_departure_at
 `
 
 type InsertStopVisitParams struct {
@@ -510,6 +513,7 @@ func (q *Queries) InsertStopVisit(ctx context.Context, arg InsertStopVisitParams
 		&i.DepartureClientID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PlannedDepartureAt,
 	)
 	return i, err
 }
@@ -853,7 +857,7 @@ func (q *Queries) ListStopPoints(ctx context.Context, companyID uuid.UUID) ([]Li
 
 const listStopVisits = `-- name: ListStopVisits :many
 
-SELECT id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at FROM departure_stop_visits WHERE departure_id = $1 ORDER BY arrived_at
+SELECT id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at, planned_departure_at FROM departure_stop_visits WHERE departure_id = $1 ORDER BY arrived_at
 `
 
 // ============================ Journal des arrets ============================
@@ -887,6 +891,7 @@ func (q *Queries) ListStopVisits(ctx context.Context, departureID uuid.UUID) ([]
 			&i.DepartureClientID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.PlannedDepartureAt,
 		); err != nil {
 			return nil, err
 		}
@@ -913,6 +918,47 @@ type RescheduleDepartureStopsParams struct {
 func (q *Queries) RescheduleDepartureStops(ctx context.Context, arg RescheduleDepartureStopsParams) error {
 	_, err := q.db.Exec(ctx, rescheduleDepartureStops, arg.NewDepartureAt, arg.OldDepartureAt, arg.DepartureID)
 	return err
+}
+
+const setPlannedDeparture = `-- name: SetPlannedDeparture :one
+UPDATE departure_stop_visits SET planned_departure_at = $1
+WHERE id = $2 AND departed_at IS NULL
+RETURNING id, company_id, departure_id, seq, reason, note, arrived_at, departed_at, arrival_lat, arrival_lng, arrival_accuracy, departure_lat, departure_lng, location_mocked, recorded_by, device_id, client_id, departure_client_id, created_at, updated_at, planned_departure_at
+`
+
+type SetPlannedDepartureParams struct {
+	PlannedDepartureAt *time.Time
+	ID                 uuid.UUID
+}
+
+// Heure de départ annoncée d'un arrêt encore ouvert.
+func (q *Queries) SetPlannedDeparture(ctx context.Context, arg SetPlannedDepartureParams) (DepartureStopVisit, error) {
+	row := q.db.QueryRow(ctx, setPlannedDeparture, arg.PlannedDepartureAt, arg.ID)
+	var i DepartureStopVisit
+	err := row.Scan(
+		&i.ID,
+		&i.CompanyID,
+		&i.DepartureID,
+		&i.Seq,
+		&i.Reason,
+		&i.Note,
+		&i.ArrivedAt,
+		&i.DepartedAt,
+		&i.ArrivalLat,
+		&i.ArrivalLng,
+		&i.ArrivalAccuracy,
+		&i.DepartureLat,
+		&i.DepartureLng,
+		&i.LocationMocked,
+		&i.RecordedBy,
+		&i.DeviceID,
+		&i.ClientID,
+		&i.DepartureClientID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.PlannedDepartureAt,
+	)
+	return i, err
 }
 
 const setRouteItinerary = `-- name: SetRouteItinerary :one

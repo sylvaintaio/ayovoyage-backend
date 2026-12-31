@@ -142,6 +142,7 @@ type StopVisitView struct {
 	Note       string     `json:"note,omitempty"`
 	ArrivedAt  time.Time  `json:"arrived_at"`
 	DepartedAt *time.Time `json:"departed_at,omitempty"`
+	PlannedAt  *time.Time `json:"planned_departure_at,omitempty" doc:"Heure de départ annoncée par le contrôleur (pause)"`
 	Latitude   *float64   `json:"latitude,omitempty"`
 	Longitude  *float64   `json:"longitude,omitempty"`
 	Accuracy   *float32   `json:"accuracy,omitempty"`
@@ -157,7 +158,7 @@ func LoadVisits(ctx context.Context, q *store.Queries, departureID uuid.UUID) ([
 	out := make([]StopVisitView, 0, len(rows))
 	for _, v := range rows {
 		out = append(out, StopVisitView{ID: v.ID, Seq: v.Seq, Reason: v.Reason, Note: v.Note, ArrivedAt: v.ArrivedAt,
-			DepartedAt: v.DepartedAt, Latitude: v.ArrivalLat, Longitude: v.ArrivalLng, Accuracy: v.ArrivalAccuracy, Mocked: v.LocationMocked})
+			DepartedAt: v.DepartedAt, PlannedAt: v.PlannedDepartureAt, Latitude: v.ArrivalLat, Longitude: v.ArrivalLng, Accuracy: v.ArrivalAccuracy, Mocked: v.LocationMocked})
 	}
 	return out, nil
 }

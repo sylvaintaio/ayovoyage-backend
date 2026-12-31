@@ -5498,7 +5498,7 @@ components:
           format: date-time
           type: string
         visits:
-          description: Arrêts déclarés par le contrôleur (heures et motif seulement)
+          description: "Arrêts déclarés par le contrôleur : heures, motif, et lieu ou durée (note) d'une pause, d'une descente ou d'une montée"
           items:
             $ref: "#/components/schemas/StopVisitView"
           type: array
@@ -7498,6 +7498,12 @@ components:
           maximum: 90
           minimum: -90
           type: number
+        leave_in_minutes:
+          description: "Départ annoncé, en minutes après at (arrival : durée de la pause ; par défaut celle de la ligne)"
+          format: int64
+          maximum: 180
+          minimum: 0
+          type: integer
         longitude:
           format: double
           maximum: 180
@@ -7528,9 +7534,11 @@ components:
           minimum: 0
           type: integer
         type:
+          description: "leave_in : heure de départ annoncée ou décalée (leave_in_minutes) pour l'arrêt en cours"
           enum:
             - arrival
             - departure
+            - leave_in
           type: string
         visit_client_id:
           description: "Départ : client_id de l'arrivée correspondante (absent : dernier arrêt ouvert)"
@@ -7658,6 +7666,10 @@ components:
           type: boolean
         note:
           type: string
+        planned_departure_at:
+          description: Heure de départ annoncée aux voyageurs
+          format: date-time
+          type: string
         reason:
           enum:
             - planned
@@ -7703,6 +7715,10 @@ components:
           description: Position simulée signalée par le téléphone
           type: boolean
         note:
+          type: string
+        planned_departure_at:
+          description: Heure de départ annoncée par le contrôleur (pause)
+          format: date-time
           type: string
         reason:
           enum:
@@ -15201,7 +15217,7 @@ paths:
       security:
         - bearerAuth: []
         - cookieAuth: []
-      summary: "Journal des arrêts : arrivée, départ, arrêt imprévu"
+      summary: "Journal des arrêts : arrivée, départ annoncé, départ, arrêt imprévu"
       tags:
         - Agent — Embarquement
   /v1/agent/departures/{id}/sync:
@@ -18686,7 +18702,7 @@ paths:
         - Public — Agences et villes
   /v1/public/trips/{token}:
     get:
-      description: "Le jeton vient de `share_url` (voyageur) ou `track_url` (personnel). Ne renvoie que l'avancement du car : aucun nom de voyageur ou d'employé, aucune remarque, aucune position. Le lien expire 24 h après l'arrivée prévue (410)."
+      description: "Le jeton vient de `share_url` (voyageur) ou `track_url` (personnel). Ne renvoie que l'avancement du car : aucun nom de voyageur ou d'employé, aucune position ; la remarque du contrôleur n'est donnée que pour une pause, une descente ou une montée (lieu, durée). Le lien expire 24 h après l'arrivée prévue (410)."
       operationId: get-public-trip
       parameters:
         - in: path

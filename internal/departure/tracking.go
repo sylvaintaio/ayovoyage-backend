@@ -27,7 +27,8 @@ type TripProgress struct {
 	ShareURL        string          `json:"share_url" doc:"Lien de suivi sans compte, à partager avec ses proches"`
 }
 
-// PublicTrip : avancement d'un car pour toute personne qui a le lien. Aucun nom, aucune remarque libre, aucune position GPS.
+// PublicTrip : avancement d'un car pour toute personne qui a le lien. Aucun nom, aucune position GPS ;
+// remarques du contrôleur : seulement le lieu et la durée d'une pause, d'une descente ou d'une montée (publicNote).
 type PublicTrip struct {
 	CompanyName     string          `json:"company_name"`
 	Origin          string          `json:"origin_city"`
@@ -35,7 +36,7 @@ type PublicTrip struct {
 	DepartureAt     time.Time       `json:"departure_at"`
 	DepartureStatus string          `json:"departure_status"`
 	Stops           []DepartureStop `json:"stops"`
-	Visits          []StopVisitView `json:"visits" doc:"Arrêts déclarés par le contrôleur (heures et motif seulement)"`
+	Visits          []StopVisitView `json:"visits" doc:"Arrêts déclarés par le contrôleur : heures, motif, et lieu ou durée (note) d'une pause, d'une descente ou d'une montée"`
 	DelayMinutes    int             `json:"delay_minutes"`
 	UpdatedAt       time.Time       `json:"updated_at"`
 }
@@ -73,11 +74,21 @@ func delayOf(stops []DepartureStop, visits []StopVisitView) int {
 	return delay
 }
 
+// publicNote : lieu et durée d'un arrêt normal, saisis pour les voyageurs. La remarque d'un incident
+// (contrôle, panne…) peut citer une personne : elle reste réservée aux voyageurs du car et à la compagnie.
+func publicNote(v StopVisitView) string {
+	switch v.Reason {
+	case "pause", "dropoff", "pickup":
+		return v.Note
+	}
+	return ""
+}
+
 func (h *Handler) registerTracking(api huma.API) {
 	huma.Register(api, apix.WithDescription(apix.Op("get-public-trip", http.MethodGet, "/v1/public/trips/{token}", tagPublic,
 		"Suivi d'un car par lien partagé (sans compte)", apix.Public),
 		"Le jeton vient de `share_url` (voyageur) ou `track_url` (personnel). Ne renvoie que l'avancement du car : aucun nom de "+
-			"voyageur ou d'employé, aucune remarque, aucune position. Le lien expire 24 h après l'arrivée prévue (410)."),
+			"voyageur ou d'employé, aucune position ; la remarque du contrôleur n'est donnée que pour une pause, une descente ou une montée (lieu, durée). Le lien expire 24 h après l'arrivée prévue (410)."),
 		func(ctx context.Context, in *struct {
 			Token string `path:"token" minLength:"32" maxLength:"32"`
 		}) (*struct{ Body PublicTrip }, error) {
@@ -110,7 +121,7 @@ func (h *Handler) registerTracking(api huma.API) {
 				out.Body.Visits = make([]StopVisitView, 0, len(visits))
 				for _, v := range visits {
 					out.Body.Visits = append(out.Body.Visits, StopVisitView{ID: v.ID, Seq: v.Seq, Reason: v.Reason,
-						ArrivedAt: v.ArrivedAt, DepartedAt: v.DepartedAt})
+						ArrivedAt: v.ArrivedAt, DepartedAt: v.DepartedAt, PlannedAt: v.PlannedAt, Note: publicNote(v)})
 				}
 				return nil
 			})
