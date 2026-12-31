@@ -39,6 +39,9 @@ func TestBookingEmailEscapesHTML(t *testing.T) {
 	if !strings.Contains(m.HTML, "25\u202f000\u00a0F\u00a0CFA") || !strings.Contains(m.HTML, "2 passagers") {
 		t.Fatal("montant ou aperçu mal formatés")
 	}
+	if !strings.Contains(m.HTML, "au moins 30 minutes avant, avec le QR code") || !strings.Contains(m.Text, "au moins 30 minutes avant") {
+		t.Fatal("consigne de départ absente du billet acheté à l'avance")
+	}
 	dump(t, "booking.html", m.HTML)
 }
 

@@ -6,6 +6,9 @@ SELECT * FROM customers WHERE id = $1;
 -- name: GetCustomerByPhone :one
 SELECT * FROM customers WHERE phone = $1;
 
+-- name: GetCustomerByEmail :one
+SELECT * FROM customers WHERE lower(email) = lower(@email::text);
+
 -- name: UpsertCustomerByEmail :one
 -- Crée le client s'il n'existe pas (connexion par e-mail).
 INSERT INTO customers (email, full_name, referral_code)

@@ -131,6 +131,11 @@ func (s *Service) create(ctx context.Context, tx pgx.Tx, q *store.Queries, cc cr
 		return store.Booking{}, huma.Error409Conflict("Départ annulé : vente à bord impossible")
 	}
 
+	if onboard && in.ContactEmail != "" && cc.customerID == nil {
+		if cc.customerID, err = customerByEmail(ctx, q, in.ContactEmail, contactPhone != ""); err != nil {
+			return store.Booking{}, err
+		}
+	}
 	// Vente au guichet ou à bord : le client est identifié par son téléphone (fidélité),
 	// sauf modification d'une réservation existante (le client est déjà connu).
 	if (cc.channel == "counter" || onboard) && contactPhone != "" && cc.customerID == nil {

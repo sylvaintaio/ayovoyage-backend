@@ -33,6 +33,8 @@ type OnboardSaleInput struct {
 	Passengers   []OnboardPassenger `json:"passengers" minItems:"1" maxItems:"10"`
 	ContactName  string             `json:"contact_name,omitempty" maxLength:"120"`
 	ContactPhone string             `json:"contact_phone,omitempty" maxLength:"20" doc:"Facultatif : billet par SMS et points de fidélité"`
+	ContactEmail string             `json:"contact_email,omitempty" maxLength:"254" doc:"Facultatif : billet par e-mail ; achat rattaché au compte de cette adresse"`
+	TicketToken  string             `json:"ticket_token,omitempty" maxLength:"64" doc:"Jeton du lien du billet, tiré au hasard par le téléphone (32 caractères hexadécimaux) : QR code affiché même sans réseau. Absent : créé par le serveur"`
 	SoldAt       time.Time          `json:"sold_at" doc:"Heure réelle de la vente (plafonnée à l'heure du serveur)"`
 	Offline      bool               `json:"offline,omitempty" doc:"Vente faite sans réseau, sur les places du quota"`
 	Collected    int64              `json:"collected,omitempty" minimum:"0" doc:"Hors connexion : montant encaissé par le contrôleur"`
@@ -45,6 +47,7 @@ type OnboardSaleResult struct {
 	Result       string         `json:"result" enum:"recorded,duplicate,issue,awaiting_payment"`
 	Message      string         `json:"message"`
 	Booking      *BookingDetail `json:"booking,omitempty"`
+	TicketToken  string         `json:"ticket_token,omitempty" doc:"Lien du billet : page /billet/{jeton} du site"`
 	// Hors connexion : le serveur a dû changer de siège, ou le prix diffère de celui encaissé.
 	SeatChanged bool  `json:"seat_changed,omitempty"`
 	PriceGap    int64 `json:"price_gap,omitempty" doc:"Montant encaissé - prix calculé par le serveur"`
@@ -112,6 +115,9 @@ func (s *Service) alreadySent(ctx context.Context, q *store.Queries, p auth.Prin
 			return res, false, err
 		}
 		res.Result, res.Message, res.Booking = "duplicate", "Vente déjà enregistrée", &detail
+		if b.ShareToken != nil {
+			res.TicketToken = *b.ShareToken
+		}
 		// Mobile Money lancé avant la coupure : toujours en attente de paiement.
 		if b.Status == "pending" {
 			res.Result, res.Message = "awaiting_payment", "En attente du paiement Mobile Money"
@@ -163,6 +169,12 @@ func (s *Service) SellOnboard(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 
 	create := CreateInput{DepartureID: d.ID, BoardingSeq: boarding, AlightingSeq: &in.AlightingSeq,
 		ContactName: strings.TrimSpace(in.ContactName), ContactPhone: strings.TrimSpace(in.ContactPhone)}
+	// E-mail mal saisi : signalé en direct ; sans réseau, l'argent est déjà encaissé, la vente passe sans e-mail.
+	if strings.TrimSpace(in.ContactEmail) != "" {
+		if create.ContactEmail = cleanEmail(in.ContactEmail); create.ContactEmail == "" && !in.Offline {
+			return res, huma.Error422UnprocessableEntity("Adresse e-mail invalide")
+		}
+	}
 	for i, ps := range in.Passengers {
 		name := strings.TrimSpace(ps.Name)
 		if len([]rune(name)) < 2 {
@@ -207,12 +219,17 @@ func (s *Service) SellOnboard(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 		return res, err
 	}
 
+	if res.TicketToken, err = ticketTokenFor(ctx, q, in.TicketToken); err != nil {
+		return res, err
+	}
+	link := store.SetBookingClientSaleParams{ID: b.ID, ClientSaleID: &in.ClientSaleID, SoldOffline: in.Offline, ShareToken: &res.TicketToken}
+
 	// Mobile Money du voyageur : réservation gardée le temps du paiement, billets émis à la confirmation.
 	if in.Payment == "online" {
 		if in.Offline {
 			return res, huma.Error422UnprocessableEntity("Le paiement Mobile Money demande du réseau : encaissez en espèces")
 		}
-		if err := q.SetBookingClientSale(ctx, store.SetBookingClientSaleParams{ID: b.ID, ClientSaleID: &in.ClientSaleID}); err != nil {
+		if err := q.SetBookingClientSale(ctx, link); err != nil {
 			return res, err
 		}
 		detail, err := LoadDetail(ctx, q, b.ID)
@@ -241,7 +258,7 @@ func (s *Service) SellOnboard(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 	if _, err := s.ConfirmPaid(ctx, tx, q, b.ID, paid); err != nil {
 		return res, err
 	}
-	if err := q.SetBookingClientSale(ctx, store.SetBookingClientSaleParams{ID: b.ID, ClientSaleID: &in.ClientSaleID, SoldOffline: in.Offline}); err != nil {
+	if err := q.SetBookingClientSale(ctx, link); err != nil {
 		return res, err
 	}
 	detail, err := LoadDetail(ctx, q, b.ID)

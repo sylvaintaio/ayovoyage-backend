@@ -1727,6 +1727,24 @@ components:
         - slug
         - country_code
       type: object
+    Claim-onboard-ticketRequest:
+      additionalProperties: false
+      properties:
+        ticket_token:
+          maxLength: 32
+          minLength: 32
+          type: string
+      required:
+        - ticket_token
+      type: object
+    Claim-onboard-ticketResponse:
+      additionalProperties: false
+      properties:
+        booking_id:
+          type: string
+      required:
+        - booking_id
+      type: object
     Close-cashRequest:
       additionalProperties: false
       properties:
@@ -4056,6 +4074,9 @@ components:
           type: boolean
         status:
           type: string
+        ticket_token:
+          description: "Lien du billet : page /billet/{jeton} du site ; absent des ventes anciennes"
+          type: string
       required:
         - booking_id
         - reference
@@ -4093,6 +4114,10 @@ components:
           format: int64
           minimum: 0
           type: integer
+        contact_email:
+          description: "Facultatif : billet par e-mail ; achat rattaché au compte de cette adresse"
+          maxLength: 254
+          type: string
         contact_name:
           maxLength: 120
           type: string
@@ -4119,6 +4144,10 @@ components:
         sold_at:
           description: Heure réelle de la vente (plafonnée à l'heure du serveur)
           format: date-time
+          type: string
+        ticket_token:
+          description: "Jeton du lien du billet, tiré au hasard par le téléphone (32 caractères hexadécimaux) : QR code affiché même sans réseau. Absent : créé par le serveur"
+          maxLength: 64
           type: string
       required:
         - client_sale_id
@@ -4148,6 +4177,9 @@ components:
           type: string
         seat_changed:
           type: boolean
+        ticket_token:
+          description: "Lien du billet : page /billet/{jeton} du site"
+          type: string
       required:
         - client_sale_id
         - result
@@ -5407,6 +5439,77 @@ components:
         - average
         - total
         - reviews
+      type: object
+    PublicSale:
+      additionalProperties: false
+      properties:
+        arrival_eta:
+          description: Heure prévue à l'arrêt de descente
+          format: date-time
+          type: string
+        claimable:
+          description: "Achat sans compte : peut être ajouté aux voyages d'un client connecté"
+          type: boolean
+        company_name:
+          type: string
+        currency:
+          type: string
+        departure_at:
+          description: Heure prévue à l'arrêt de montée
+          format: date-time
+          type: string
+        departure_status:
+          type: string
+        destination_city:
+          type: string
+        origin_city:
+          type: string
+        reference:
+          type: string
+        status:
+          description: "pending : paiement Mobile Money attendu ; confirmed : billets émis"
+          type: string
+        tickets:
+          items:
+            $ref: "#/components/schemas/PublicTicket"
+          type: array
+        total_amount:
+          format: int64
+          type: integer
+        track_token:
+          description: Suivi du car (GET /v1/public/trips/{token}) ; absent quand le voyage est terminé
+          type: string
+      required:
+        - reference
+        - status
+        - company_name
+        - origin_city
+        - destination_city
+        - departure_at
+        - arrival_eta
+        - departure_status
+        - tickets
+        - total_amount
+        - currency
+        - claimable
+      type: object
+    PublicTicket:
+      additionalProperties: false
+      properties:
+        qr_payload:
+          description: À présenter lors d'un contrôle
+          type: string
+        seat_label:
+          type: string
+        status:
+          type: string
+        ticket_number:
+          type: string
+      required:
+        - ticket_number
+        - seat_label
+        - status
+        - qr_payload
       type: object
     PublicTracking:
       additionalProperties: false
@@ -16133,6 +16236,56 @@ paths:
       summary: Réserver (bloque les sièges pendant le paiement)
       tags:
         - Réservations
+  /v1/bookings/claim:
+    post:
+      description: |-
+        Rattache au client connecté l'achat du lien `ticket_token`. Le premier compte le garde ; un achat fait avec un téléphone ou un e-mail appartient déjà au compte correspondant (409). Renvoyer la demande est sans effet.
+
+        Réservé aux **clients** connectés.
+      operationId: claim-onboard-ticket
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Claim-onboard-ticketRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Claim-onboard-ticketResponse"
+          description: OK
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unauthorized
+        "403":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Forbidden
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Internal Server Error
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      summary: Ajouter à mes voyages un achat fait à bord
+      tags:
+        - Public — Recherche de départs
   /v1/bookings/{id}:
     get:
       description: Réservé aux **clients** connectés.
@@ -18700,6 +18853,34 @@ paths:
       summary: "Vitrine du site : chiffres clés, lignes, offres, fidélité"
       tags:
         - Public — Agences et villes
+  /v1/public/tickets/{token}:
+    get:
+      description: "Le jeton vient du QR code du reçu (`ticket_token` de la vente). Ne renvoie ni nom, ni téléphone, ni e-mail. 404 : vente pas encore envoyée par le téléphone du contrôleur (réessayer) ; 409 : vente à régulariser ; 410 : lien éteint 30 jours après l'arrivée prévue."
+      operationId: get-public-ticket
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema:
+            maxLength: 32
+            minLength: 32
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicSale"
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorModel"
+          description: Error
+      summary: Billets achetés à bord, par le lien du reçu (sans compte)
+      tags:
+        - Public — Recherche de départs
   /v1/public/trips/{token}:
     get:
       description: "Le jeton vient de `share_url` (voyageur) ou `track_url` (personnel). Ne renvoie que l'avancement du car : aucun nom de voyageur ou d'employé, aucune position ; la remarque du contrôleur n'est donnée que pour une pause, une descente ou une montée (lieu, durée). Le lien expire 24 h après l'arrivée prévue (410)."

@@ -136,6 +136,9 @@ func (w *BookingConfirmedWorker) Work(ctx context.Context, job *river.Job[jobs.B
 			seats = append(seats, t.SeatLabel)
 		}
 		link := fmt.Sprintf("%s/compte/reservations/%s", n.WebURL, b.ID)
+		if b.ShareToken != nil { // vente à bord : page du billet, sans compte
+			link = n.WebURL + "/billet/" + *b.ShareToken
+		}
 		template, oldRef := "booking_confirmed", ""
 		sms := fmt.Sprintf("%s : réservation %s confirmée. %s → %s le %s, siège(s) %s. Billet : %s",
 			d.CompanyName, b.Reference, d.OriginCity, d.DestinationCity, formatDate(d.DepartureAt),
@@ -167,7 +170,7 @@ func (w *BookingConfirmedWorker) Work(ctx context.Context, job *river.Job[jobs.B
 				Destination: d.DestinationCity, DepartureDate: FrenchDate(d.DepartureAt.In(localTZ)),
 				DepartureTime: d.DepartureAt.In(localTZ).Format("15:04"), Agency: d.OriginAgencyName,
 				Amount: b.TotalAmount, Currency: b.Currency, Link: link,
-				Changed: b.ChangedFromBookingID != nil, OldReference: oldRef}
+				Changed: b.ChangedFromBookingID != nil, OldReference: oldRef, Onboard: b.ShareToken != nil}
 			for _, t := range tickets {
 				view.Passengers = append(view.Passengers, Passenger{Seat: t.SeatLabel, Name: t.PassengerName, Ticket: t.TicketNumber})
 			}

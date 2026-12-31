@@ -36,9 +36,41 @@ func (q *Queries) BlockOnboardSeat(ctx context.Context, arg BlockOnboardSeatPara
 	return err
 }
 
+const claimBooking = `-- name: ClaimBooking :execrows
+UPDATE bookings SET customer_id = $1 WHERE id = $2 AND customer_id IS NULL AND status = 'confirmed'
+`
+
+type ClaimBookingParams struct {
+	CustomerID *uuid.UUID
+	ID         uuid.UUID
+}
+
+// Rattache un achat fait à bord sans compte ; sans effet s'il appartient déjà à quelqu'un.
+func (q *Queries) ClaimBooking(ctx context.Context, arg ClaimBookingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimBooking, arg.CustomerID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const claimBookingInvoices = `-- name: ClaimBookingInvoices :exec
+UPDATE invoices SET customer_id = $1 WHERE booking_id = $2 AND customer_id IS NULL
+`
+
+type ClaimBookingInvoicesParams struct {
+	CustomerID *uuid.UUID
+	BookingID  *uuid.UUID
+}
+
+func (q *Queries) ClaimBookingInvoices(ctx context.Context, arg ClaimBookingInvoicesParams) error {
+	_, err := q.db.Exec(ctx, claimBookingInvoices, arg.CustomerID, arg.BookingID)
+	return err
+}
+
 const getBookingByClientSale = `-- name: GetBookingByClientSale :one
 
-SELECT id, company_id, reference, departure_id, customer_id, channel, agency_id, created_by_staff_id, status, contact_name, contact_phone, contact_email, subtotal_amount, discount_amount, loyalty_points_used, loyalty_points_amount, total_amount, currency, expires_at, confirmed_at, cancelled_at, cancel_reason, created_at, updated_at, changed_from_booking_id, change_count, change_fee_amount, change_credit_amount, reminder_sent_at, day_reminder_sent_at, billing_name, billing_tax_id, payment_mode, pay_by, pay_reminder_sent_at, promo_code_id, promo_code, promo_amount, early_bird_amount, referral_amount, boarding_seq, alighting_seq, client_sale_id, sold_offline FROM bookings WHERE created_by_staff_id = $1 AND client_sale_id = $2
+SELECT id, company_id, reference, departure_id, customer_id, channel, agency_id, created_by_staff_id, status, contact_name, contact_phone, contact_email, subtotal_amount, discount_amount, loyalty_points_used, loyalty_points_amount, total_amount, currency, expires_at, confirmed_at, cancelled_at, cancel_reason, created_at, updated_at, changed_from_booking_id, change_count, change_fee_amount, change_credit_amount, reminder_sent_at, day_reminder_sent_at, billing_name, billing_tax_id, payment_mode, pay_by, pay_reminder_sent_at, promo_code_id, promo_code, promo_amount, early_bird_amount, referral_amount, boarding_seq, alighting_seq, client_sale_id, sold_offline, share_token FROM bookings WHERE created_by_staff_id = $1 AND client_sale_id = $2
 `
 
 type GetBookingByClientSaleParams struct {
@@ -95,6 +127,64 @@ func (q *Queries) GetBookingByClientSale(ctx context.Context, arg GetBookingByCl
 		&i.AlightingSeq,
 		&i.ClientSaleID,
 		&i.SoldOffline,
+		&i.ShareToken,
+	)
+	return i, err
+}
+
+const getBookingByShareToken = `-- name: GetBookingByShareToken :one
+SELECT id, company_id, reference, departure_id, customer_id, channel, agency_id, created_by_staff_id, status, contact_name, contact_phone, contact_email, subtotal_amount, discount_amount, loyalty_points_used, loyalty_points_amount, total_amount, currency, expires_at, confirmed_at, cancelled_at, cancel_reason, created_at, updated_at, changed_from_booking_id, change_count, change_fee_amount, change_credit_amount, reminder_sent_at, day_reminder_sent_at, billing_name, billing_tax_id, payment_mode, pay_by, pay_reminder_sent_at, promo_code_id, promo_code, promo_amount, early_bird_amount, referral_amount, boarding_seq, alighting_seq, client_sale_id, sold_offline, share_token FROM bookings WHERE share_token = $1
+`
+
+func (q *Queries) GetBookingByShareToken(ctx context.Context, shareToken *string) (Booking, error) {
+	row := q.db.QueryRow(ctx, getBookingByShareToken, shareToken)
+	var i Booking
+	err := row.Scan(
+		&i.ID,
+		&i.CompanyID,
+		&i.Reference,
+		&i.DepartureID,
+		&i.CustomerID,
+		&i.Channel,
+		&i.AgencyID,
+		&i.CreatedByStaffID,
+		&i.Status,
+		&i.ContactName,
+		&i.ContactPhone,
+		&i.ContactEmail,
+		&i.SubtotalAmount,
+		&i.DiscountAmount,
+		&i.LoyaltyPointsUsed,
+		&i.LoyaltyPointsAmount,
+		&i.TotalAmount,
+		&i.Currency,
+		&i.ExpiresAt,
+		&i.ConfirmedAt,
+		&i.CancelledAt,
+		&i.CancelReason,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ChangedFromBookingID,
+		&i.ChangeCount,
+		&i.ChangeFeeAmount,
+		&i.ChangeCreditAmount,
+		&i.ReminderSentAt,
+		&i.DayReminderSentAt,
+		&i.BillingName,
+		&i.BillingTaxID,
+		&i.PaymentMode,
+		&i.PayBy,
+		&i.PayReminderSentAt,
+		&i.PromoCodeID,
+		&i.PromoCode,
+		&i.PromoAmount,
+		&i.EarlyBirdAmount,
+		&i.ReferralAmount,
+		&i.BoardingSeq,
+		&i.AlightingSeq,
+		&i.ClientSaleID,
+		&i.SoldOffline,
+		&i.ShareToken,
 	)
 	return i, err
 }
@@ -348,7 +438,7 @@ func (q *Queries) ListOnboardSaleIssues(ctx context.Context, departureID uuid.UU
 
 const listOnboardSales = `-- name: ListOnboardSales :many
 SELECT b.id, b.reference, b.contact_name, b.contact_phone, b.total_amount, b.status, b.boarding_seq, b.alighting_seq,
-       b.sold_offline, b.client_sale_id, b.created_at, b.created_by_staff_id,
+       b.sold_offline, b.client_sale_id, b.share_token, b.created_at, b.created_by_staff_id,
        COALESCE(s.full_name, '')::text AS seller_name,
        (SELECT count(*) FROM booking_seats bs WHERE bs.booking_id = b.id AND bs.status = 'sold')::int AS seats,
        COALESCE((SELECT string_agg(bs.seat_label, ', ' ORDER BY bs.seat_label) FROM booking_seats bs
@@ -372,6 +462,7 @@ type ListOnboardSalesRow struct {
 	AlightingSeq     int32
 	SoldOffline      bool
 	ClientSaleID     *string
+	ShareToken       *string
 	CreatedAt        time.Time
 	CreatedByStaffID *uuid.UUID
 	SellerName       string
@@ -401,6 +492,7 @@ func (q *Queries) ListOnboardSales(ctx context.Context, departureID uuid.UUID) (
 			&i.AlightingSeq,
 			&i.SoldOffline,
 			&i.ClientSaleID,
+			&i.ShareToken,
 			&i.CreatedAt,
 			&i.CreatedByStaffID,
 			&i.SellerName,
@@ -481,6 +573,18 @@ func (q *Queries) OnboardCashTotal(ctx context.Context, departureID uuid.UUID) (
 	var i OnboardCashTotalRow
 	err := row.Scan(&i.Cash, &i.SalesCount)
 	return i, err
+}
+
+const onboardIssueHasTicket = `-- name: OnboardIssueHasTicket :one
+SELECT EXISTS (SELECT 1 FROM onboard_sale_issues WHERE payload ->> 'ticket_token' = $1::text) AS found
+`
+
+// Vente sans réseau impossible à placer : son lien de billet a déjà été donné au voyageur.
+func (q *Queries) OnboardIssueHasTicket(ctx context.Context, ticketToken string) (bool, error) {
+	row := q.db.QueryRow(ctx, onboardIssueHasTicket, ticketToken)
+	var found bool
+	err := row.Scan(&found)
+	return found, err
 }
 
 const onboardIssuesCash = `-- name: OnboardIssuesCash :one
@@ -571,16 +675,22 @@ func (q *Queries) SeatHasActiveBooking(ctx context.Context, arg SeatHasActiveBoo
 }
 
 const setBookingClientSale = `-- name: SetBookingClientSale :exec
-UPDATE bookings SET client_sale_id = $1, sold_offline = $2 WHERE id = $3
+UPDATE bookings SET client_sale_id = $1, sold_offline = $2, share_token = $3 WHERE id = $4
 `
 
 type SetBookingClientSaleParams struct {
 	ClientSaleID *string
 	SoldOffline  bool
+	ShareToken   *string
 	ID           uuid.UUID
 }
 
 func (q *Queries) SetBookingClientSale(ctx context.Context, arg SetBookingClientSaleParams) error {
-	_, err := q.db.Exec(ctx, setBookingClientSale, arg.ClientSaleID, arg.SoldOffline, arg.ID)
+	_, err := q.db.Exec(ctx, setBookingClientSale,
+		arg.ClientSaleID,
+		arg.SoldOffline,
+		arg.ShareToken,
+		arg.ID,
+	)
 	return err
 }

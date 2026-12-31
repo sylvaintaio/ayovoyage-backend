@@ -350,6 +350,7 @@ func (h *Handler) recordEndStop(ctx context.Context, tx pgx.Tx, q *store.Queries
 func (h *Handler) Register(api huma.API) {
 	h.registerOnboard(api)
 	h.registerTracking(api)
+	h.registerTicketLink(api)
 	h.registerSchedules(api)
 	huma.Register(api, apix.WithDescription(apix.Op("search-departures", http.MethodGet, "/v1/public/departures/search", tagPublic,
 		"Rechercher des départs", apix.Public),
