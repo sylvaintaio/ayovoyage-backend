@@ -139,7 +139,8 @@ LEFT JOIN stop_points dsp ON dsp.id = dst.stop_point_id
 WHERE d.company_id = @company_id
   AND d.status IN ('scheduled', 'boarding', 'departed') AND (d.status <> 'departed' OR ls.seq > 0)
   AND ls.scheduled_at > now() AND ls.scheduled_at < now() + interval '7 days'
-  AND NOT EXISTS (SELECT 1 FROM departure_stop_visits v WHERE v.departure_id = d.id AND v.seq = ls.seq AND v.departed_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM departure_stop_visits v WHERE v.departure_id = d.id
+                  AND ((v.seq = ls.seq AND v.departed_at IS NOT NULL) OR v.seq > ls.seq))
 ORDER BY (dst.seq IS NOT NULL) DESC, ls.scheduled_at
 LIMIT 30;
 

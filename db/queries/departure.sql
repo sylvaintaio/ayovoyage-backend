@@ -141,7 +141,7 @@ WHERE bc.slug = @from_city AND ac.id <> bc.id
   AND (d.status <> 'departed' OR bs.seq > 0)
   AND bs.scheduled_at > now() + make_interval(mins => co.sales_cutoff_minutes)
   AND NOT EXISTS (SELECT 1 FROM departure_stop_visits v
-                  WHERE v.departure_id = d.id AND v.seq = bs.seq AND v.departed_at IS NOT NULL)
+                  WHERE v.departure_id = d.id AND ((v.seq = bs.seq AND v.departed_at IS NOT NULL) OR v.seq > bs.seq))
   AND co.status = 'active'
   AND (sqlc.narg('company_id')::uuid IS NULL OR d.company_id = sqlc.narg('company_id')::uuid)
 ORDER BY bs.scheduled_at;

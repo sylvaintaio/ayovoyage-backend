@@ -28,7 +28,7 @@ type Stop struct {
 // Validate applique les règles de cohérence d'une ligne :
 // au moins 2 arrêts, numérotés 0..n-1 ; premier arrêt = agence où l'on monte ;
 // dernier arrêt = descente possible ; heures croissantes ; point d'arrêt unique ;
-// montée seulement en agence (la montée ailleurs passe par la vente à bord) ;
+// montée sur réservation au premier arrêt et partout où la compagnie l'autorise (agence, ville ou village) ;
 // au moins une descente possible après chaque montée.
 func Validate(stops []Stop) error {
 	if len(stops) < 2 {
@@ -43,9 +43,6 @@ func Validate(stops []Stop) error {
 			return fmt.Errorf("Arrêt n° %d : point d'arrêt déjà présent sur la ligne", i+1)
 		}
 		seen[s.StopPointID] = true
-		if s.CanBoard && s.AgencyID == nil {
-			return fmt.Errorf("Arrêt n° %d : la montée sur réservation n'est possible qu'en agence", i+1)
-		}
 		if s.OffsetMinutes < 0 || s.PauseMinutes < 0 || s.PauseMinutes > 180 {
 			return fmt.Errorf("Arrêt n° %d : horaire ou pause invalide", i+1)
 		}

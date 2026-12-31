@@ -496,6 +496,31 @@ func (q *Queries) MarkInboxRead(ctx context.Context, arg MarkInboxReadParams) (i
 	return result.RowsAffected(), nil
 }
 
+const nextServedStop = `-- name: NextServedStop :one
+SELECT COALESCE(min(s.seq), -1)::int AS seq
+FROM departure_stops s
+JOIN stop_points sp ON sp.id = s.stop_point_id
+WHERE s.departure_id = $1 AND s.seq > $2
+  AND (s.pause_minutes > 0 OR sp.agency_id IS NOT NULL
+       OR s.seq = (SELECT max(x.seq) FROM departure_stops x WHERE x.departure_id = s.departure_id)
+       OR EXISTS (SELECT 1 FROM bookings b JOIN tickets t ON t.booking_id = b.id AND t.status IN ('valid', 'used')
+                  WHERE b.departure_id = s.departure_id AND b.status = 'confirmed' AND s.seq IN (b.boarding_seq, b.alighting_seq)))
+`
+
+type NextServedStopParams struct {
+	DepartureID uuid.UUID
+	AfterSeq    int32
+}
+
+// Prochain arrêt où le car s'arrête vraiment après after_seq : terminus, pause, agence, ou voyageur qui monte ou
+// descend. Les autres points de la ligne sont traversés sans arrêt. -1 : aucun.
+func (q *Queries) NextServedStop(ctx context.Context, arg NextServedStopParams) (int32, error) {
+	row := q.db.QueryRow(ctx, nextServedStop, arg.DepartureID, arg.AfterSeq)
+	var seq int32
+	err := row.Scan(&seq)
+	return seq, err
+}
+
 const purgeOldInbox = `-- name: PurgeOldInbox :execrows
 DELETE FROM inbox_messages WHERE created_at < now() - interval '90 days'
 `

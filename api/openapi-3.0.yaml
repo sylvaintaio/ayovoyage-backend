@@ -6207,7 +6207,7 @@ components:
         can_alight:
           type: boolean
         can_board:
-          description: Montée sur réservation (agences)
+          description: Montée sur réservation, en agence ou à un point d'arrêt de la route
           type: boolean
         city_id:
           type: string
@@ -7516,6 +7516,8 @@ components:
             - breakdown
             - puncture
             - pause
+            - dropoff
+            - pickup
             - traffic
             - other
             - ""
@@ -7663,6 +7665,8 @@ components:
             - breakdown
             - puncture
             - pause
+            - dropoff
+            - pickup
             - traffic
             - other
           type: string
@@ -7707,6 +7711,8 @@ components:
             - breakdown
             - puncture
             - pause
+            - dropoff
+            - pickup
             - traffic
             - other
           type: string

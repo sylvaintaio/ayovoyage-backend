@@ -1003,7 +1003,7 @@ func (q *Queries) StaffBusyOnDeparture(ctx context.Context, arg StaffBusyOnDepar
 
 const stopDeparted = `-- name: StopDeparted :one
 SELECT EXISTS (SELECT 1 FROM departure_stop_visits
-               WHERE departure_id = $1 AND seq = $2 AND departed_at IS NOT NULL)::bool
+               WHERE departure_id = $1 AND ((seq = $2 AND departed_at IS NOT NULL) OR seq > $2))::bool
 `
 
 type StopDepartedParams struct {
@@ -1011,6 +1011,7 @@ type StopDepartedParams struct {
 	Seq         *int32
 }
 
+// Arrêt quitté, ou dépassé sans s'y arrêter (le car est déjà arrivé plus loin).
 func (q *Queries) StopDeparted(ctx context.Context, arg StopDepartedParams) (bool, error) {
 	row := q.db.QueryRow(ctx, stopDeparted, arg.DepartureID, arg.Seq)
 	var column_1 bool

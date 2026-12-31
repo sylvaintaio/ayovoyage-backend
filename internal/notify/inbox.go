@@ -210,9 +210,14 @@ const staleTripNews = 30 * time.Minute
 // (sauf ceux qui viennent de monter).
 func (n *Notifier) notifyNextAlighting(ctx context.Context, q *store.Queries, d store.GetDepartureDetailRow, stops []segment.Stop,
 	a jobs.DepartureProgressArgs, delay time.Duration) error {
-	next := a.Seq + 1
-	if next >= len(stops) || time.Since(a.DepartedAt) > staleTripNews {
+	if time.Since(a.DepartedAt) > staleTripNews {
 		return nil
+	}
+	// Les arrêts où personne ne monte ni ne descend sont traversés : le « prochain arrêt » est le suivant desservi.
+	served, err := q.NextServedStop(ctx, store.NextServedStopParams{DepartureID: d.ID, AfterSeq: int32(a.Seq)})
+	next := int(served)
+	if err != nil || next < 0 || next >= len(stops) {
+		return err
 	}
 	list, err := q.ListTravellersOnTrip(ctx, store.ListTravellersOnTripParams{DepartureID: d.ID, AfterSeq: int32(a.Seq)})
 	if err != nil {
@@ -234,14 +239,14 @@ func (n *Notifier) notifyNextAlighting(ctx context.Context, q *store.Queries, d 
 	return nil
 }
 
-// UnplannedStopWorker : arrêt imprévu (contrôle, panne…). Préviens les voyageurs à bord et ceux qui attendent plus loin.
+// UnplannedStopWorker : arrêt hors des arrêts de la ligne (pause, contrôle, panne…). Préviens les voyageurs à bord et ceux qui attendent plus loin.
 type UnplannedStopWorker struct {
 	river.WorkerDefaults[jobs.UnplannedStopArgs]
 	N *Notifier
 }
 
 var stopReasons = map[string]string{"police": "contrôle de police", "breakdown": "panne", "puncture": "crevaison",
-	"pause": "pause non prévue", "traffic": "embouteillage"}
+	"traffic": "embouteillage"}
 
 func (w *UnplannedStopWorker) Work(ctx context.Context, job *river.Job[jobs.UnplannedStopArgs]) error {
 	n := w.N
@@ -264,11 +269,18 @@ func (w *UnplannedStopWorker) Work(ctx context.Context, job *river.Job[jobs.Unpl
 		if stop == nil || stop.DepartedAt != nil || time.Since(stop.ArrivedAt) > staleTripNews {
 			return nil
 		}
+		// Descente ou montée d'un voyageur : arrêt normal et bref, visible dans le suivi, sans notification.
+		if stop.Reason == "dropoff" || stop.Reason == "pickup" {
+			return nil
+		}
 		d, err := q.GetDepartureDetail(ctx, job.Args.DepartureID)
 		if err != nil {
 			return err
 		}
-		body := fmt.Sprintf("Votre car %s est arrêté depuis %s", d.RouteName, clock(stop.ArrivedAt))
+		title, body := "Arrêt imprévu", fmt.Sprintf("Votre car %s est arrêté depuis %s", d.RouteName, clock(stop.ArrivedAt))
+		if stop.Reason == "pause" {
+			title, body = "Pause en cours de route", fmt.Sprintf("Votre car %s fait une pause depuis %s", d.RouteName, clock(stop.ArrivedAt))
+		}
 		if reason := stopReasons[stop.Reason]; reason != "" {
 			body += " : " + reason
 		}
@@ -280,7 +292,7 @@ func (w *UnplannedStopWorker) Work(ctx context.Context, job *river.Job[jobs.Unpl
 		for _, t := range list {
 			companyID := d.CompanyID
 			n.inboxQuiet(ctx, q, Note{CustomerID: t.CustomerID, CompanyID: &companyID, Kind: "unplanned_stop",
-				Title: "Arrêt imprévu", Body: body, Link: "/reservations/" + t.BookingID.String(),
+				Title: title, Body: body, Link: "/reservations/" + t.BookingID.String(),
 				Data:     map[string]string{"booking_id": t.BookingID.String(), "departure_id": d.ID.String()},
 				DedupKey: fmt.Sprintf("unplanned:%s", stop.ID)})
 		}

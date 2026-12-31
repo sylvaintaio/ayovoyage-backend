@@ -125,8 +125,9 @@ LIMIT 1;
 SELECT EXISTS (SELECT 1 FROM departure_crew WHERE departure_id = @departure_id AND staff_id = @staff_id)::bool;
 
 -- name: StopDeparted :one
+-- Arrêt quitté, ou dépassé sans s'y arrêter (le car est déjà arrivé plus loin).
 SELECT EXISTS (SELECT 1 FROM departure_stop_visits
-               WHERE departure_id = @departure_id AND seq = @seq AND departed_at IS NOT NULL)::bool;
+               WHERE departure_id = @departure_id AND ((seq = @seq AND departed_at IS NOT NULL) OR seq > @seq))::bool;
 
 -- name: DepartureLastSeq :one
 -- Indice du dernier arrêt d'un départ (tout le trajet = [0, dernier]).

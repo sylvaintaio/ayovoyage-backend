@@ -23,7 +23,7 @@ import (
 type StopVisit struct {
 	ID         uuid.UUID  `json:"id"`
 	Seq        *int32     `json:"seq,omitempty" doc:"Arrêt prévu (indice dans stops) ; absent : arrêt imprévu"`
-	Reason     string     `json:"reason" enum:"planned,police,breakdown,puncture,pause,traffic,other"`
+	Reason     string     `json:"reason" enum:"planned,police,breakdown,puncture,pause,dropoff,pickup,traffic,other"`
 	Note       string     `json:"note,omitempty"`
 	ArrivedAt  time.Time  `json:"arrived_at"`
 	DepartedAt *time.Time `json:"departed_at,omitempty"`
@@ -61,7 +61,7 @@ type StopEventInput struct {
 	Type          string    `json:"type" enum:"arrival,departure"`
 	VisitClientID string    `json:"visit_client_id,omitempty" maxLength:"64" doc:"Départ : client_id de l'arrivée correspondante (absent : dernier arrêt ouvert)"`
 	Seq           *int32    `json:"seq,omitempty" minimum:"0" doc:"Arrivée à un arrêt prévu ; absent : arrêt imprévu (reason obligatoire)"`
-	Reason        string    `json:"reason,omitempty" enum:"planned,police,breakdown,puncture,pause,traffic,other,"`
+	Reason        string    `json:"reason,omitempty" enum:"planned,police,breakdown,puncture,pause,dropoff,pickup,traffic,other,"`
 	Note          string    `json:"note,omitempty" maxLength:"500" doc:"Arrêt imprévu : précision ; départ : motif d'une attente plus longue que prévu"`
 	At            time.Time `json:"at" doc:"Heure réelle de l'événement (plafonnée à l'heure du serveur)"`
 	Latitude      *float64  `json:"latitude,omitempty" minimum:"-90" maximum:"90"`

@@ -690,7 +690,7 @@ WHERE bc.slug = $2 AND ac.id <> bc.id
   AND (d.status <> 'departed' OR bs.seq > 0)
   AND bs.scheduled_at > now() + make_interval(mins => co.sales_cutoff_minutes)
   AND NOT EXISTS (SELECT 1 FROM departure_stop_visits v
-                  WHERE v.departure_id = d.id AND v.seq = bs.seq AND v.departed_at IS NOT NULL)
+                  WHERE v.departure_id = d.id AND ((v.seq = bs.seq AND v.departed_at IS NOT NULL) OR v.seq > bs.seq))
   AND co.status = 'active'
   AND ($5::uuid IS NULL OR d.company_id = $5::uuid)
 ORDER BY bs.scheduled_at
