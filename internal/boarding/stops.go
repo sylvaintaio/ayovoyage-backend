@@ -10,6 +10,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river"
 
 	"busvoyage/internal/auth"
 	"busvoyage/internal/departure"
@@ -27,6 +28,7 @@ type StopVisit struct {
 	Note       string     `json:"note,omitempty"`
 	ArrivedAt  time.Time  `json:"arrived_at"`
 	DepartedAt *time.Time `json:"departed_at,omitempty"`
+	PlannedAt  *time.Time `json:"planned_departure_at,omitempty" doc:"Heure de départ annoncée aux voyageurs"`
 	Latitude   *float64   `json:"latitude,omitempty"`
 	Longitude  *float64   `json:"longitude,omitempty"`
 	Accuracy   *float32   `json:"accuracy,omitempty" doc:"Précision du GPS (mètres)"`
@@ -36,7 +38,7 @@ type StopVisit struct {
 
 func toVisit(v store.DepartureStopVisit) StopVisit {
 	out := StopVisit{ID: v.ID, Seq: v.Seq, Reason: v.Reason, Note: v.Note, ArrivedAt: v.ArrivedAt, DepartedAt: v.DepartedAt,
-		Latitude: v.ArrivalLat, Longitude: v.ArrivalLng, Accuracy: v.ArrivalAccuracy, Mocked: v.LocationMocked}
+		PlannedAt: v.PlannedDepartureAt, Latitude: v.ArrivalLat, Longitude: v.ArrivalLng, Accuracy: v.ArrivalAccuracy, Mocked: v.LocationMocked}
 	if v.ClientID != nil {
 		out.ClientID = *v.ClientID
 	}
@@ -58,11 +60,12 @@ func loadVisits(ctx context.Context, q *store.Queries, departureID uuid.UUID) ([
 // StopEventInput : événement du journal, envoyé en direct ou après une coupure de réseau.
 type StopEventInput struct {
 	ClientID      string    `json:"client_id" minLength:"1" maxLength:"64" doc:"Identifiant unique côté téléphone : renvoyer un événement est sans effet"`
-	Type          string    `json:"type" enum:"arrival,departure"`
+	Type          string    `json:"type" enum:"arrival,departure,leave_in" doc:"leave_in : heure de départ annoncée ou décalée (leave_in_minutes) pour l'arrêt en cours"`
 	VisitClientID string    `json:"visit_client_id,omitempty" maxLength:"64" doc:"Départ : client_id de l'arrivée correspondante (absent : dernier arrêt ouvert)"`
 	Seq           *int32    `json:"seq,omitempty" minimum:"0" doc:"Arrivée à un arrêt prévu ; absent : arrêt imprévu (reason obligatoire)"`
 	Reason        string    `json:"reason,omitempty" enum:"planned,police,breakdown,puncture,pause,dropoff,pickup,traffic,other,"`
 	Note          string    `json:"note,omitempty" maxLength:"500" doc:"Arrêt imprévu : précision ; départ : motif d'une attente plus longue que prévu"`
+	LeaveIn       int       `json:"leave_in_minutes,omitempty" minimum:"0" maximum:"180" doc:"Départ annoncé, en minutes après at (arrival : durée de la pause ; par défaut celle de la ligne)"`
 	At            time.Time `json:"at" doc:"Heure réelle de l'événement (plafonnée à l'heure du serveur)"`
 	Latitude      *float64  `json:"latitude,omitempty" minimum:"-90" maximum:"90"`
 	Longitude     *float64  `json:"longitude,omitempty" minimum:"-180" maximum:"180"`
@@ -78,7 +81,7 @@ type StopEventResult struct {
 
 func (h *Handler) registerStopJournal(api huma.API) {
 	huma.Register(api, apix.WithDescription(apix.Op("record-stop-events", http.MethodPost, "/v1/agent/departures/{id}/stop-events", tagAgent,
-		"Journal des arrêts : arrivée, départ, arrêt imprévu", apix.Staff, fieldRoles...),
+		"Journal des arrêts : arrivée, départ annoncé, départ, arrêt imprévu", apix.Staff, fieldRoles...),
 		"Réservé au contrôleur du départ (et à l'administrateur), depuis un terminal enregistré. Les événements sont traités "+
 			"dans l'ordre chronologique ; `client_id` rend l'envoi idempotent (file hors connexion). Une arrivée clôt l'arrêt "+
 			"précédent resté ouvert. Effets : départ du premier arrêt → départ « parti » ; arrivée au dernier arrêt → « arrivé »."),
@@ -115,8 +118,9 @@ func (h *Handler) registerStopJournal(api huma.API) {
 				if err != nil {
 					return err
 				}
-				agencyAt := map[int32]uuid.UUID{}
+				agencyAt, pauseAt := map[int32]uuid.UUID{}, map[int32]int{}
 				for _, st := range stopRows {
+					pauseAt[st.Seq] = int(st.PauseMinutes)
 					if st.AgencyID != nil {
 						agencyAt[st.Seq] = *st.AgencyID
 					}
@@ -157,9 +161,19 @@ func (h *Handler) registerStopJournal(api huma.API) {
 						if err != nil {
 							return err
 						}
+						leaveIn := e.LeaveIn
+						if leaveIn == 0 && e.Seq != nil {
+							leaveIn = pauseAt[*e.Seq]
+						}
+						if leaveIn > 0 {
+							// Pause courte : l'annonce suffit, pas de rappel.
+							if v, err = h.announceDeparture(ctx, tx, q, v, at, leaveIn, now, leaveIn >= minReminderPause); err != nil {
+								return err
+							}
+						}
 						visit := toVisit(v)
 						res.Result, res.Visit = "recorded", &visit
-						if e.Seq == nil && h.Queue != nil {
+						if (e.Seq == nil || leaveIn > 0) && h.Queue != nil {
 							if err := h.Queue.InsertTx(ctx, tx, jobs.UnplannedStopArgs{DepartureID: d.ID, VisitID: v.ID}); err != nil {
 								return err
 							}
@@ -172,6 +186,24 @@ func (h *Handler) registerStopJournal(api huma.API) {
 								return err
 							}
 						}
+					case "leave_in":
+						if e.LeaveIn <= 0 {
+							return huma.Error422UnprocessableEntity("Indiquez dans combien de minutes le car repart")
+						}
+						target, err := h.openVisit(ctx, q, d.ID, dev, e.VisitClientID)
+						if err != nil {
+							return err
+						}
+						if target == nil || target.DepartedAt != nil {
+							res.Result = "ignored"
+							break
+						}
+						v, err := h.announceDeparture(ctx, tx, q, *target, at, e.LeaveIn, now, true)
+						if err != nil {
+							return err
+						}
+						visit := toVisit(v)
+						res.Result, res.Visit = "recorded", &visit
 					case "departure":
 						// Départ déjà reçu (renvoi après coupure) : sans effet, même si un autre arrêt est ouvert depuis.
 						if prev, err := q.GetStopVisitByDepartureClientID(ctx, store.GetStopVisitByDepartureClientIDParams{
@@ -232,6 +264,33 @@ func (h *Handler) registerStopJournal(api huma.API) {
 			}
 			return out, nil
 		})
+}
+
+// reminderLead : les voyageurs sont rappelés 5 min avant le départ annoncé, pour une pause d'au moins minReminderPause.
+const (
+	reminderLead     = 5 * time.Minute
+	minReminderPause = 10
+)
+
+// announceDeparture enregistre l'heure de départ annoncée d'un arrêt en cours et programme le rappel aux voyageurs
+// (tout de suite si le départ est dans moins de 5 min). Même heure renvoyée après une coupure : sans effet.
+func (h *Handler) announceDeparture(ctx context.Context, tx pgx.Tx, q *store.Queries, v store.DepartureStopVisit, at time.Time,
+	minutes int, now time.Time, remind bool) (store.DepartureStopVisit, error) {
+	planned := at.Add(time.Duration(minutes) * time.Minute).Truncate(time.Second)
+	if v.PlannedDepartureAt != nil && v.PlannedDepartureAt.Equal(planned) {
+		return v, nil
+	}
+	v, err := q.SetPlannedDeparture(ctx, store.SetPlannedDepartureParams{ID: v.ID, PlannedDepartureAt: &planned})
+	if err != nil || !remind || h.Queue == nil || !planned.After(now) {
+		return v, err
+	}
+	args := jobs.LeavingSoonArgs{DepartureID: v.DepartureID, VisitID: v.ID, PlannedAt: planned}
+	when := planned.Add(-reminderLead)
+	if !when.After(now) {
+		return v, h.Queue.InsertTx(ctx, tx, args)
+	}
+	args.Controller = true
+	return v, h.Queue.InsertTxOpts(ctx, tx, args, &river.InsertOpts{ScheduledAt: when})
 }
 
 // openVisit : arrêt visé par un départ — celui de l'arrivée indiquée, sinon le dernier arrêt encore ouvert.

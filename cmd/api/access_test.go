@@ -650,12 +650,60 @@ func TestTripFeedback(t *testing.T) {
 	if n := testdb.One[int](t, a.db, "SELECT count(*)::int FROM inbox_messages WHERE customer_id = $1 AND title = 'Pause en cours de route'", near.ID); n != 1 {
 		t.Errorf("pause : %d notifications", n)
 	}
-	event(map[string]any{"type": "arrival", "reason": "dropoff"})
+	event(map[string]any{"type": "arrival", "reason": "dropoff", "note": "Carrefour Kilibo"})
 	unplanned()
 	event(map[string]any{"type": "departure"})
-	if notes(near, "unplanned_stop") != 2 {
-		t.Errorf("descente d'un voyageur : %d notifications, attendu 2", notes(near, "unplanned_stop"))
+	if notes(near, "unplanned_stop") != 1 || notes(near, "trip_pause") != 1 {
+		t.Errorf("descente d'un voyageur : %d et %d notifications, attendu 1 et 1", notes(near, "unplanned_stop"), notes(near, "trip_pause"))
 	}
+
+	// Rappel de départ : 5 min avant l'heure annoncée ; annulé si l'heure est décalée ou si le car est reparti.
+	event(map[string]any{"type": "arrival", "reason": "pause", "leave_in_minutes": 15})
+	remind := func(controller bool) {
+		t.Helper()
+		var args jobs.LeavingSoonArgs
+		args.DepartureID, args.Controller = dep, controller
+		args.VisitID = testdb.One[uuid.UUID](t, a.db, "SELECT id FROM departure_stop_visits WHERE departure_id = $1 ORDER BY arrived_at DESC LIMIT 1", dep)
+		args.PlannedAt = testdb.One[time.Time](t, a.db, "SELECT planned_departure_at FROM departure_stop_visits WHERE id = $1", args.VisitID)
+		stale := args
+		stale.PlannedAt = args.PlannedAt.Add(-time.Minute)
+		for _, x := range []jobs.LeavingSoonArgs{stale, args, args} {
+			if err := (&notify.LeavingSoonWorker{N: notifier}).Work(context.Background(), &river.Job[jobs.LeavingSoonArgs]{Args: x}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	jobsAt := func() (n int, minutes int) {
+		return testdb.One[int](t, a.db, "SELECT count(*)::int FROM river_job WHERE kind = 'notify_leaving_soon'"),
+			testdb.One[int](t, a.db, `SELECT round(extract(epoch FROM scheduled_at - now()) / 60)::int FROM river_job
+				WHERE kind = 'notify_leaving_soon' ORDER BY id DESC LIMIT 1`)
+	}
+	if c, m := jobsAt(); c != 1 || m != 10 {
+		t.Errorf("pause de 15 min : %d rappel(s), dans %d min ; attendu 1, dans 10 min", c, m)
+	}
+	remind(true)
+	staff := testdb.One[int](t, a.db, "SELECT count(*)::int FROM inbox_messages WHERE staff_id = $1 AND kind = 'departure_soon'", agent.ID)
+	if notes(near, "departure_soon") != 1 || notes(far, "departure_soon") != 1 || staff != 1 {
+		t.Errorf("rappel : %d, %d et contrôleur %d ; attendu 1 chacun", notes(near, "departure_soon"), notes(far, "departure_soon"), staff)
+	}
+	event(map[string]any{"type": "leave_in", "leave_in_minutes": 5}) // « On repart dans 5 min »
+	if c, m := jobsAt(); c != 2 || m > 0 {
+		t.Errorf("annonce : %d rappel(s), dans %d min ; attendu 2, tout de suite", c, m)
+	}
+	remind(false)
+	if notes(near, "departure_soon") != 2 {
+		t.Errorf("annonce du contrôleur : %d notifications, attendu 2", notes(near, "departure_soon"))
+	}
+	event(map[string]any{"type": "departure"})
+	remind(true)
+	if notes(near, "departure_soon") != 2 {
+		t.Error("rappel envoyé alors que le car est reparti")
+	}
+	event(map[string]any{"type": "arrival", "reason": "pause", "leave_in_minutes": 5}) // trop court : pas de rappel
+	if c, _ := jobsAt(); c != 2 {
+		t.Errorf("pause de 5 min : %d rappels, attendu 2", c)
+	}
+	event(map[string]any{"type": "departure"})
 	event(map[string]any{"type": "arrival", "seq": 1})
 	event(map[string]any{"type": "departure"})
 	// Arrêt 2 (descente du voyageur) : annoncé dès qu'aucun arrêt n'est desservi avant lui.
@@ -679,8 +727,13 @@ func TestTripFeedback(t *testing.T) {
 	}
 	public := a.want(200, auth.Principal{}, "GET", "/v1/public/trips/"+token, nil)
 	raw, _ := json.Marshal(public)
-	if len(public["visits"].([]any)) != 5 {
+	if len(public["visits"].([]any)) != 7 {
 		t.Errorf("arrêts publics : %s", raw)
+	}
+	for _, place := range []string{"15 min environ", "Carrefour Kilibo"} {
+		if !strings.Contains(string(raw), place) {
+			t.Errorf("le lien public n'indique pas « %s »", place)
+		}
 	}
 	for _, private := range []string{"Awa", "Koffi", "+229", agent.ID.String(), driver.ID.String()} {
 		if strings.Contains(string(raw), private) {

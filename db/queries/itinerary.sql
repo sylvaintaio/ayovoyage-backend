@@ -171,6 +171,12 @@ UPDATE departure_stop_visits SET departed_at = GREATEST(@departed_at, arrived_at
 WHERE id = @id AND departed_at IS NULL
 RETURNING *;
 
+-- name: SetPlannedDeparture :one
+-- Heure de départ annoncée d'un arrêt encore ouvert.
+UPDATE departure_stop_visits SET planned_departure_at = @planned_departure_at
+WHERE id = @id AND departed_at IS NULL
+RETURNING *;
+
 -- name: GetStopVisitByDepartureClientID :one
 SELECT * FROM departure_stop_visits WHERE device_id = @device_id AND departure_client_id = @departure_client_id;
 

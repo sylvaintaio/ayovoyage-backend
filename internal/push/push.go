@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,8 @@ type Message struct {
 	Data map[string]string
 	// Badge : nombre de messages non lus, affiché sur l'icône de l'application.
 	Badge int
+	// TTL : au-delà, la notification n'est plus livrée (0 : sans limite).
+	TTL time.Duration
 }
 
 // Sender envoie une notification.
@@ -79,21 +82,27 @@ func (f *FCM) Send(ctx context.Context, m Message) error {
 		return fmt.Errorf("jeton d'accès Firebase : %w", err)
 	}
 	badge := m.Badge
+	android := map[string]any{
+		"priority": "high",
+		"notification": map[string]any{
+			"channel_id":         "ayo_voyage",
+			"sound":              "default",
+			"notification_count": badge,
+		},
+	}
+	apns := map[string]any{
+		"payload": map[string]any{"aps": map[string]any{"badge": badge, "sound": "default"}},
+	}
+	if m.TTL > 0 { // téléphone éteint ou sans réseau : une nouvelle périmée n'est pas livrée
+		android["ttl"] = fmt.Sprintf("%ds", int(m.TTL.Seconds()))
+		apns["headers"] = map[string]string{"apns-expiration": strconv.FormatInt(time.Now().Add(m.TTL).Unix(), 10)}
+	}
 	payload := map[string]any{"message": map[string]any{
 		"token":        m.Token,
 		"notification": map[string]string{"title": m.Title, "body": m.Body},
 		"data":         m.Data,
-		"android": map[string]any{
-			"priority": "high",
-			"notification": map[string]any{
-				"channel_id":         "ayo_voyage",
-				"sound":              "default",
-				"notification_count": badge,
-			},
-		},
-		"apns": map[string]any{
-			"payload": map[string]any{"aps": map[string]any{"badge": badge, "sound": "default"}},
-		},
+		"android":      android,
+		"apns":         apns,
 	}}
 	body, err := json.Marshal(payload)
 	if err != nil {

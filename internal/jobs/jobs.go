@@ -41,6 +41,18 @@ type UnplannedStopArgs struct {
 
 func (UnplannedStopArgs) Kind() string { return "notify_unplanned_stop" }
 
+// LeavingSoonArgs : le car repart bientôt d'un arrêt en cours. Sans effet si le car est déjà reparti
+// ou si l'heure annoncée a changé depuis (pause prolongée : une autre tâche prend le relais).
+type LeavingSoonArgs struct {
+	DepartureID uuid.UUID `json:"departure_id"`
+	VisitID     uuid.UUID `json:"visit_id"`
+	PlannedAt   time.Time `json:"planned_at"`
+	// Controller : rappeler aussi au contrôleur (rappel automatique, et non annonce qu'il vient de faire).
+	Controller bool `json:"controller"`
+}
+
+func (LeavingSoonArgs) Kind() string { return "notify_leaving_soon" }
+
 // CrewAssignedArgs : membres d'équipage nouvellement affectés à un départ.
 type CrewAssignedArgs struct {
 	DepartureID uuid.UUID   `json:"departure_id"`

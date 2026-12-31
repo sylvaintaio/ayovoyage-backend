@@ -218,6 +218,7 @@ func build(ctx context.Context, cfg config.Config, db *database.DB) (*app, func(
 	river.AddWorker(workers, &notify.SendPushWorker{N: notifier})
 	river.AddWorker(workers, &notify.DepartureProgressWorker{N: notifier})
 	river.AddWorker(workers, &notify.UnplannedStopWorker{N: notifier})
+	river.AddWorker(workers, &notify.LeavingSoonWorker{N: notifier})
 	river.AddWorker(workers, &notify.CrewAssignedWorker{N: notifier})
 	river.AddWorker(workers, &departure.GenerateSchedulesWorker{DB: db})
 
